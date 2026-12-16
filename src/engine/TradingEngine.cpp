@@ -3,6 +3,7 @@
 #include "strategy/StrategyFactory.hpp"
 #include <stdexcept>
 #include <utility>
+#include <type_traits>
 namespace trading_app_cli {
 namespace {
 RunConfiguration validated(RunConfiguration config) {
@@ -131,8 +132,10 @@ void TradingEngine::processProposal(const FillProposal& proposal, const Executio
     (void)checkedNext(statistics_.execution_attempts);
     (void)checkedNext(statistics_.executions_filled);
     (void)checkedNext(statistics_.executions_rejected);
+    std::optional<PortfolioAccounting> candidate;
     if (report.status == OrderStatus::Filled) {
-        const auto applied = account_.applyFill(report);
+        candidate.emplace(account_);
+        const auto applied = candidate->applyFill(report);
         if (applied.status == FillApplyStatus::Rejected) {
             if (applied.reason != FillRejectReason::InsufficientCash
                 && applied.reason != FillRejectReason::InsufficientHoldings)
@@ -147,11 +150,18 @@ void TradingEngine::processProposal(const FillProposal& proposal, const Executio
             throw std::logic_error("Unknown accounting outcome");
         }
     }
-    broker_.recordExecution(report);
+    static_assert(std::is_nothrow_move_assignable_v<PortfolioAccounting>);
+    executions_.push_back({report, opportunity.context, opportunity.source_sequence});
+    try {
+        broker_.recordExecution(report);
+    } catch (...) {
+        executions_.pop_back();
+        throw;
+    }
+    if (report.status == OrderStatus::Filled) account_ = std::move(*candidate);
     increment(statistics_.execution_attempts);
     if (report.status == OrderStatus::Filled) increment(statistics_.executions_filled);
     else increment(statistics_.executions_rejected);
-    executions_.push_back({report, opportunity.context, opportunity.source_sequence});
 }
 PendingOrderView TradingEngine::makePendingView() const { return PendingOrderView{broker_.orders()}; }
 void TradingEngine::processCompletedBar(const BarEvent& bar) {

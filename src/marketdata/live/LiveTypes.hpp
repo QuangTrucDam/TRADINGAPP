@@ -47,7 +47,14 @@ struct Envelope {
     std::string text;
     std::int64_t enqueued_ns{};
 };
+enum class CommandStatus { Applied, Rejected, Cancelled, Failed };
+struct CommandOutcome {
+    std::uint64_t id;
+    CommandStatus status;
+};
 struct Snapshot {
+    // Pipeline-local receipts. The archive retains its original processor watermark.
+    std::vector<CommandOutcome> outcomes;
     std::string session, state{"Disconnected"}, error, recording, symbol, unit, entitlement;
     std::uint64_t received{}, processed{}, rejected{}, duplicates{}, late{}, gaps{}, reconnects{}, queue_high{};
     std::uint64_t version{};

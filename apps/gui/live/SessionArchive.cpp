@@ -596,6 +596,8 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
                             (e.side == Side::Buy ? e.price.units > old->second.protection.units
                                                  : e.price.units < old->second.protection.units))
                             throw std::runtime_error("Fill price/protection mismatch");
+                        if (checkedNotional(e.quantity, e.price).units > config->maximum_order_notional.units)
+                            throw std::runtime_error("Gross execution notional risk violation");
                         if (account->applyFill(e).status != FillApplyStatus::Applied)
                             throw std::runtime_error("Ledger account rejected fill");
                         ++result.executions;

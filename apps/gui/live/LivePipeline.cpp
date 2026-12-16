@@ -17,7 +17,10 @@ std::int64_t elapsed(std::chrono::steady_clock::time_point origin) {
 }
 } // namespace
 LivePipeline::LivePipeline(Configuration c, StreamRunner stream)
-    : config_(std::move(c)), stream_(std::move(stream)), input_(config_.queue_capacity),
+    : LivePipeline(std::move(c), std::move(stream), {}) {}
+LivePipeline::LivePipeline(Configuration c, StreamRunner stream, DispatchHook hook)
+    : config_(std::move(c)), stream_(std::move(stream)), beforeDispatch_(std::move(hook)),
+      input_(config_.queue_capacity),
       session_(QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()),
       origin_(std::chrono::steady_clock::now()) {
     if (config_.provider == Provider::Binance && config_.symbol != "BTCUSDT")
@@ -55,21 +58,43 @@ void LivePipeline::publish(Snapshot s) {
     s.version = snapshot_.version + 1;
     snapshot_ = std::move(s);
 }
+void LivePipeline::closeAdmission() {
+    std::lock_guard lock(admission_);
+    closed_ = true;
+}
+void LivePipeline::requestStop() {
+    closeAdmission();
+    stop_ = true;
+}
+void LivePipeline::acknowledge(std::uint64_t through) {
+    std::lock_guard lock(mutex_);
+    if (through > consumed_ && through <= snapshot_.command_ack)
+        consumed_ = through;
+}
 std::uint64_t LivePipeline::command(Input i) {
-    if (finished() || stop_)
+    std::lock_guard lock(admission_);
+    if (closed_ || stop_)
         throw std::logic_error("Feed is disconnected/stopping");
-    i.command_id = ++next_command_;
+    const bool stop = i.kind == Input::Kind::Stop;
+    const auto outstanding = next_command_ - consumed_.load();
+    if (outstanding >= capacity + 1 && stop)
+        return next_command_; // only Stop could have occupied the reserved slot
+    if ((!stop && outstanding >= capacity) || next_command_ == UINT64_MAX)
+        throw std::runtime_error("GUI command capacity exhausted");
+    i.command_id = next_command_ + 1;
     if (!commands_.push(std::move(i)))
         throw std::runtime_error("GUI command queue full");
+    ++next_command_;
+    input_.wake();
     return next_command_;
 }
-void LivePipeline::setIndicatorPeriod(std::size_t p) {
+std::uint64_t LivePipeline::setIndicatorPeriod(std::size_t p) {
     if (p < 2 || p > 10000)
         throw std::invalid_argument("Indicator period outside 2..10000");
     Input i;
     i.kind = Input::Kind::Indicator;
     i.period = p;
-    command(std::move(i));
+    return command(std::move(i));
 }
 std::uint64_t LivePipeline::startPaper(SessionConfiguration c) {
     validateSession(c);
@@ -80,12 +105,10 @@ std::uint64_t LivePipeline::startPaper(SessionConfiguration c) {
     return command(std::move(i));
 }
 std::uint64_t LivePipeline::stopPaper() {
-    if (finished())
-        return next_command_;
-    const auto id = ++next_command_;
-    if (urgent_stop_command_.exchange(id) == 0)
-        input_.wake();
-    return id;
+    Input i;
+    i.kind = Input::Kind::Stop;
+    i.reason = "user stop";
+    return command(std::move(i));
 }
 
 void LivePipeline::network() {
@@ -131,7 +154,19 @@ void LivePipeline::process() {
     LiveProcessor processor(config_.symbol);
     TimingSeries queue_wait, core, receipt_commit, decision_submit;
     bool ended = false, recording_complete = false;
+    std::uint64_t in_flight = 0;
+    s.outcomes.reserve(capacity + 1);
+    auto prune = [&] {
+        const auto released = consumed_.load();
+        std::erase_if(s.outcomes, [released](const auto &o) { return o.id <= released; });
+    };
+    auto settle = [&](std::uint64_t id, CommandStatus status) {
+        prune();
+        s.outcomes.push_back({id, status});
+        s.command_ack = id;
+    };
     auto update = [&] {
+        prune();
         const auto &p = processor.state();
         s.state = p.feed_state;
         s.error = p.error;
@@ -150,7 +185,6 @@ void LivePipeline::process() {
         s.warmup = p.warmup;
         s.indicator_period = p.indicator_period;
         s.transport_healthy = p.connected && p.subscribed;
-        s.command_ack = p.command_ack;
         s.quote = p.quote;
         s.heartbeat = p.heartbeat;
         s.paper = p.paper;
@@ -189,8 +223,18 @@ void LivePipeline::process() {
             i.sequence = prior.processed + 1;
             i.clock_ns = std::max(i.clock_ns, prior.clock_ns);
             i.time = std::max(i.time, prior.now);
+            if (i.kind == Input::Kind::End || i.kind == Input::Kind::Failure)
+                closeAdmission();
+            if (beforeDispatch_)
+                beforeDispatch_(i, prior);
             const auto before = std::chrono::steady_clock::now();
             const auto result = processor.apply(i);
+            if (in_flight) {
+                const bool rejected = std::any_of(result.transitions.begin(), result.transitions.end(),
+                    [](const auto &t) { return t.kind == "start_rejected"; });
+                settle(in_flight, rejected ? CommandStatus::Rejected : CommandStatus::Applied);
+                in_flight = 0;
+            }
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - before)
                                 .count();
@@ -216,8 +260,10 @@ void LivePipeline::process() {
         auto last_publish = std::chrono::steady_clock::now();
         Envelope e;
         Input cmd;
-        while (!input_.drained()) {
+        while (!ended && !processor.state().failed && !input_.drained()) {
+            const auto prior_ack = s.command_ack;
             while (commands_.pop(cmd, std::chrono::milliseconds(0))) {
+                in_flight = cmd.command_id;
                 if (config_.synthetic) {
                     cmd.clock_ns = processor.state().clock_ns;
                     cmd.time = processor.state().now;
@@ -228,16 +274,9 @@ void LivePipeline::process() {
                 cmd.receipt_ns = cmd.clock_ns;
                 apply(cmd);
             }
-            if (auto id = urgent_stop_command_.exchange(0)) {
-                Input stop;
-                stop.kind = Input::Kind::Stop;
-                stop.command_id = id;
-                stop.reason = "user stop";
-                stop.clock_ns = config_.synthetic ? processor.state().clock_ns : elapsed(origin_);
-                stop.time = config_.synthetic ? processor.state().now : utcNow();
-                stop.receipt_ns = stop.clock_ns;
-                apply(stop);
-            }
+            // An idle feed may supply no further envelopes to trigger publication.
+            if (prior_ack != s.command_ack)
+                update();
             s.performance.recorder_depth = archive.depth();
             s.performance.recorder_high = archive.highWater();
             s.performance.recorder_overflows = archive.overflows();
@@ -348,6 +387,7 @@ void LivePipeline::process() {
                 last_publish = std::chrono::steady_clock::now();
             }
         }
+        closeAdmission();
         if (overflow_ && !processor.state().failed) {
             Input i;
             i.kind = Input::Kind::Failure;
@@ -390,6 +430,12 @@ void LivePipeline::process() {
         stop_ = true;
         s.error = "Live processing exception; recording incomplete";
     }
+    closeAdmission();
+    // Admission is permanently closed. FIFO IDs form a contiguous settled prefix.
+    if (in_flight)
+        settle(in_flight, CommandStatus::Failed);
+    while (s.command_ack < next_command_)
+        settle(s.command_ack + 1, CommandStatus::Cancelled);
     s.recording_ok = recording_complete;
     update();
     if (!recording_complete) {

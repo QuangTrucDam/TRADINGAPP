@@ -201,6 +201,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     form->addRow("Quote max age (seconds)", u.quote_age);
     form->addRow("Max quantity / order", u.max_quantity);
     form->addRow("Max position", u.max_position);
+    u.max_notional->setToolTip("Maximum gross USD per buy or sell before fees. "
+                               "A sell above this limit expires even at a better price.");
     form->addRow("Max order notional", u.max_notional);
     form->addRow("Max pending", u.max_pending);
     form->addRow(u.realtime);

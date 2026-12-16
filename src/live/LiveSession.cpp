@@ -17,9 +17,10 @@ std::size_t warmup(const StrategyConfiguration &c) {
     return c.kind == StrategyKind::Momentum || c.kind == StrategyKind::VNMomentum ? c.lookback + 1 : 1;
 }
 Price protectedPrice(Price reference, int bps, Side side) {
-    auto scaled = checkedNotional(side == Side::Buy ? 10000 + bps : 10000 - bps, reference).units;
-    // Maximum buy cost rounds up; sell protection rounds down, in fixed-point units.
-    return Price{scaled / 10000 + (side == Side::Buy && scaled % 10000 ? 1 : 0)};
+    const auto offset = (reference.units / 10000) * bps +
+                        ((reference.units % 10000) * bps + 9999) / 10000;
+    return Price{side == Side::Buy ? checkedAdd(Money{reference.units}, Money{offset}).units
+                                  : reference.units - offset};
 }
 } // namespace
 void validateSession(const SessionConfiguration &c) {
@@ -116,7 +117,7 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
     latest_time_ = now;
     latest_ns_ = ns;
     expireDue(ns);
-    // Never turn a repeatedly polled cached quote into a new execution opportunity.
+
     bool duplicate = quote_ && q.bid == quote_->bid && q.ask == quote_->ask &&
                      q.source_time == quote_->source_time && q.update_id == quote_->update_id;
     if (quote_ && q.source_time && quote_->source_time && *q.source_time < *quote_->source_time)
@@ -128,6 +129,11 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
         if (p.order.status != OrderStatus::Accepted || seq <= p.order.submission_dispatch_sequence ||
             q.receipt_ns < p.submitted_ns)
             continue;
+        if (p.order.request.side == Side::Buy &&
+            q.ask.units > std::numeric_limits<std::int64_t>::max() - config_.execution.slippage_units) {
+            expire(p, "buy price overflows after slippage");
+            continue;
+        }
         Price fill;
         if (p.order.request.side == Side::Buy)
             fill.units = checkedAdd(Money{q.ask.units}, Money{config_.execution.slippage_units}).units;
@@ -136,6 +142,10 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
         if (fill.units <= 0 || (p.order.request.side == Side::Buy ? fill.units > p.protection.units
                                                                   : fill.units < p.protection.units)) {
             expire(p, "quote outside price protection");
+            continue;
+        }
+        if (fill.units > config_.maximum_order_notional.units / p.order.request.quantity) {
+            expire(p, "gross execution notional limit");
             continue;
         }
         ExecutionReport execution{p.order.id,
@@ -148,8 +158,7 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
                                   config_.execution.flat_fee,
                                   OrderStatus::Filled,
                                   {}};
-        // Prepare allocations and arithmetic before the financial commit. Following
-        // applyFill's strong commit, all remaining state transitions are no-throw moves.
+        
         auto next = p;
         next.reserved_cash = {};
         next.reserved_shares = 0;
@@ -198,7 +207,7 @@ void LiveSession::submit(const OrderRequest &request, EventTime now, std::int64_
         else if (pendingOrders().size() >= config_.maximum_pending)
             reason = "pending order limit";
         else {
-            // A second same-side request at this decision position is rejected as duplicate.
+            
             bool duplicate = false;
             Quantity pending_buys = 0;
             for (const auto &old : orders_)
@@ -234,7 +243,9 @@ void LiveSession::submit(const OrderRequest &request, EventTime now, std::int64_
                     p.reserved_shares = request.quantity;
             }
         }
-    } catch (const std::exception &) {
+    } catch (const std::overflow_error &) {
+        reason = "checked risk arithmetic rejected order";
+    } catch (const std::invalid_argument &) {
         reason = "checked risk arithmetic rejected order";
     }
     Money cash = reserved_cash_;

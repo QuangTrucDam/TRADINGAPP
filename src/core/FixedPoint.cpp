@@ -70,9 +70,13 @@ namespace {
                 ? static_cast<std::uint64_t>(-(units + 1)) + 1U
                 : static_cast<std::uint64_t>(units);
             const auto fraction = std::to_string(magnitude % scale);
-            return (negative ? std::string("-") : std::string{})
-                + std::to_string(magnitude / scale) + "."
-                + std::string(4 - fraction.size(), '0') + fraction;
+            std::string result;
+            if (negative) result.push_back('-');
+            result += std::to_string(magnitude / scale);
+            result.push_back('.');
+            result.append(4 - fraction.size(), '0');
+            result += fraction;
+            return result;
         }
 
         struct DivisionResult { 

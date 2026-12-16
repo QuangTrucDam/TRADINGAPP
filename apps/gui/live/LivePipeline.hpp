@@ -16,24 +16,35 @@ class LivePipeline {
     ~LivePipeline();
     LivePipeline(const LivePipeline &) = delete;
     LivePipeline &operator=(const LivePipeline &) = delete;
-    void requestStop() { stop_ = true; }
+    void requestStop();
     bool finished() const { return network_done_ && processing_done_; }
     Snapshot snapshot() const;
-    void setIndicatorPeriod(std::size_t);
+    // Sole GUI consumer releases capacity after copying a published batch.
+    void acknowledge(std::uint64_t through);
+    // Submit only from the GUI thread. FIFO settlement relies on one queue producer.
+    std::uint64_t setIndicatorPeriod(std::size_t);
     std::uint64_t startPaper(SessionConfiguration);
     std::uint64_t stopPaper();
 
   private:
+    friend struct PipelineProbe;
+    using DispatchHook = std::function<void(const Input &, const ProcessorState &)>;
+    LivePipeline(Configuration, StreamRunner, DispatchHook);
     std::uint64_t command(Input);
+    void closeAdmission();
     void network();
     void process();
     void publish(Snapshot);
     Configuration config_;
     StreamRunner stream_;
+    DispatchHook beforeDispatch_;
     LiveEventQueue<Envelope> input_;
-    LiveEventQueue<Input> commands_{32}; // GUI is its sole producer
+    static constexpr std::size_t capacity = 32;
+    LiveEventQueue<Input> commands_{capacity + 1}; // reserve the last slot for Stop
+    std::mutex admission_;
+    bool closed_{};
     std::uint64_t next_command_{};
-    std::atomic<std::uint64_t> urgent_stop_command_{0};
+    std::atomic<std::uint64_t> consumed_{0};
     std::atomic<bool> stop_{false}, network_done_{false}, processing_done_{false}, overflow_{false};
     mutable std::mutex mutex_;
     Snapshot snapshot_;
