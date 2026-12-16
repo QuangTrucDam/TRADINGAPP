@@ -29,6 +29,9 @@ struct Input {
     std::optional<LiveQuote> quote;
     std::optional<SessionConfiguration> configuration;
     std::size_t period{14};
+    std::uint64_t epoch{}, envelope_sequence{}, observation_index{};
+    std::optional<EventTime> receipt_utc, dispatch_utc;
+    bool discarded_batch{};
 };
 struct ProcessingResult {
     std::vector<Bar> bars;
@@ -36,6 +39,8 @@ struct ProcessingResult {
     std::string quality;
 };
 struct ProcessorState {
+    ChannelHealth channels;
+    QuoteQuality quote_quality;
     std::string feed_state{"Disconnected"}, error;
     bool connected{}, subscribed{}, failed{};
     std::uint64_t processed{}, trades{}, quotes{}, rejected{}, duplicates{}, gaps{}, reconnects{}, late{},
@@ -54,6 +59,7 @@ struct ProcessorState {
 class LiveProcessor {
   public:
     explicit LiveProcessor(std::string symbol);
+    LiveProcessor(std::string symbol, Provider provider);
     void abortSession();
     ProcessingResult apply(const Input &);
     const ProcessorState &state() const { return state_; }
@@ -62,12 +68,19 @@ class LiveProcessor {
     void invalidate(EventTime now);
     void collect(ProcessingResult &);
     std::string symbol_;
+    Provider provider_;
     ProcessorState state_;
     LiveBarBuilder builder_;
     IndicatorSeries indicators_;
     std::unique_ptr<LiveSession> session_;
     std::set<std::uint64_t> ids_;
-    std::deque<std::uint64_t> id_order_;
-    bool seen_connection_{};
+    std::deque<std::pair<std::uint64_t, EventTime>> id_order_;
+    // The sequence baseline survives temporary loss of display eligibility.
+    std::optional<LiveQuote> baseline_;
+    bool tagged_epoch_{};
+    std::int64_t connected_ns_{};
+    std::optional<EventTime> receipt_origin_, dispatch_origin_;
+    bool checkClocks(const Input &);
+    EventTime eventFrontier(const Input &) const;
 };
 }

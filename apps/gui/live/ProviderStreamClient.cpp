@@ -43,7 +43,8 @@ const char *socketFailure(QAbstractSocket::SocketError error) {
 void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &queue, std::atomic<bool> &stop,
                        std::atomic<bool> &overflow, std::chrono::steady_clock::time_point origin,
                        const std::string &loopback_test_endpoint, const ProviderFixture *fixture,
-                       FailureState *failure) {
+                       FailureState *failure,
+                       const std::atomic<std::uint64_t> *verified_epoch) {
     QUrl test_url(QString::fromStdString(loopback_test_endpoint));
     if (!loopback_test_endpoint.empty() &&
         (test_url.scheme() != "ws" || test_url.host() != "127.0.0.1" || !test_url.userInfo().isEmpty()))
@@ -56,17 +57,21 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
 
     using Clock = std::chrono::steady_clock;
     const auto stream_symbol = QString::fromStdString(config.symbol).toLower();
-    std::uint64_t sequence = 0;
-    int attempts = 0;
+    std::uint64_t sequence = 0, epoch = 0;
+    RetryBudget budget;
     bool rest_requested = false;
     auto last_ping = Clock::now();
     QEventLoop loop;
-    auto send = [&](Envelope::Kind kind, std::string text = {}) {
+    struct Receipt {
+        Clock::time_point steady{Clock::now()};
+        EventTime utc{utcNow()};
+    };
+    auto send = [&](Envelope::Kind kind, std::string text = {}, Receipt receipt = {}) {
         Envelope e{
             ++sequence,
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin)
-                .count(),
-            utcNow(), kind, std::move(text)};
+            std::chrono::duration_cast<std::chrono::nanoseconds>(receipt.steady - origin).count(),
+            receipt.utc, kind, std::move(text)};
+        e.epoch = epoch;
         e.enqueued_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin)
                 .count();
@@ -140,7 +145,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             return reply;
         };
         QUrl url(config.provider == Provider::Binance
-                     ? (attempts % 2 == 0 ? "wss://data-stream.binance.vision:443/ws"
+                     ? (!budget.alternate() ? "wss://data-stream.binance.vision:443/ws"
                                           : "wss://stream.binance.com:443/ws")
                      : "wss://ws.finnhub.io");
         if (!loopback_test_endpoint.empty())
@@ -174,7 +179,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             loop.quit();
             if (stop)
                 return;
-            if (++attempts > 5) {
+            if (!budget.retry(epoch, verified_epoch ? verified_epoch->load() : 0)) {
                 send(Envelope::Kind::Rejected, "Reconnect attempts exhausted. Last failure: " + reason);
                 stop = true;
                 loop.quit();
@@ -217,6 +222,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                     fixture->subscribed();
                 if (stop || recovering)
                     return;
+                ++epoch;
                 send(Envelope::Kind::Connected, "transport connected; awaiting subscription evidence");
                 if (stop)
                     return;
@@ -249,6 +255,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                 quote = request("/api/v1/stock/bidask");
                 QObject::connect(
                     quote, &QNetworkReply::finished, &callbacks, guarded([&] {
+                        const Receipt receipt;
                         auto *reply = quote.data();
                         quote.clear();
                         reply->deleteLater();
@@ -264,9 +271,11 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                                              {"a", o.value("a")},
                                              {"t", o.value("t")}};
                             send(Envelope::Kind::Raw,
-                                 QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString());
+                                 QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString(), receipt);
                         } else {
-                            send(Envelope::Kind::Raw, "{\"type\":\"quote_unavailable\"}");
+                            send(Envelope::Kind::Raw,
+                                 QJsonDocument(QJsonObject{{"type", "quote_unavailable"}, {"status", status}})
+                                     .toJson(QJsonDocument::Compact).toStdString(), receipt);
                             if (status == 401 || status == 403)
                                 bidask.stop();
                             else if (status == 429)
@@ -276,7 +285,10 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             }));
             QObject::connect(&socket, &QWebSocket::textMessageReceived, &callbacks,
                              [&](const QString &message) noexcept {
-                                 dispatch([&] { send(Envelope::Kind::Raw, message.toStdString()); });
+                                 dispatch([&] {
+                                     const Receipt receipt;
+                                     send(Envelope::Kind::Raw, message.toStdString(), receipt);
+                                 });
                              });
             QObject::connect(&socket, &QWebSocket::pong, &callbacks, guarded([&] {
                 waiting_pong = false;
@@ -338,7 +350,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             if (stop)
                 loop.quit();
         });
-        retry.start(std::min(16000, 1000 * (1 << (attempts - 1))));
+        retry.start(budget.delayMs());
         clock.start(100);
         if (!stop)
             loop.exec();

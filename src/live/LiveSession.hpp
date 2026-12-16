@@ -10,6 +10,8 @@ namespace trading_app_cli::live {
 struct AccountingFailure : std::logic_error {
     using std::logic_error::logic_error;
 };
+enum class Provider { Binance, Finnhub };
+inline constexpr std::chrono::milliseconds defaultQuoteAge{5000};
 struct SessionConfiguration {
     Instrument instrument{1, "AAPL"};
     Money initial_cash{10000 * usd_scale};
@@ -19,7 +21,7 @@ struct SessionConfiguration {
     Money maximum_order_notional{100000 * usd_scale};
     std::size_t maximum_pending{8}, maximum_records{10000};
     int protection_bps{100};
-    std::chrono::milliseconds order_timeout{10000}, quote_max_age{5000};
+    std::chrono::milliseconds order_timeout{10000}, quote_max_age{defaultQuoteAge};
     bool realtime_confirmed{false};
 };
 struct LiveQuote {
@@ -29,6 +31,10 @@ struct LiveQuote {
     std::optional<std::uint64_t> update_id;
     bool operator==(const LiveQuote &) const = default;
 };
+enum class QuoteDecision { Accept, Duplicate, Outdated, Conflict, Invalid, InvalidTime };
+QuoteDecision classifyQuote(const LiveQuote &, const std::optional<LiveQuote> &previous,
+                            Provider provider, EventTime now, std::int64_t ns);
+bool plausibleSource(EventTime source, EventTime receipt);
 struct PaperOrder {
     Order order;
     Price protection{};
@@ -60,6 +66,8 @@ class LiveSession {
   public:
     LiveSession(SessionConfiguration configuration, std::string id);
     void setHealth(bool healthy, EventTime now, std::int64_t ns, std::uint64_t sequence);
+    void setTradeActive(bool active) { trade_active_ = active; }
+    void blockQuote() { quote_blocked_ = true; }
     void onTrade(Price price, EventTime time);
     void onQuote(const LiveQuote &, EventTime now, std::int64_t ns, std::uint64_t sequence);
     void onBar(const BarEvent &, EventTime now, std::int64_t ns, std::uint64_t sequence);
@@ -86,7 +94,7 @@ class LiveSession {
     std::optional<Price> mark_;
     EventTime latest_time_{};
     std::int64_t latest_ns_{};
-    bool healthy_{};
+    bool healthy_{}, quote_blocked_{}, trade_active_{true};
     std::vector<PaperOrder> orders_;
     std::vector<ExecutionReport> executions_;
     std::vector<SessionTransition> transitions_;

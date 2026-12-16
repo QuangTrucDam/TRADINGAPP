@@ -11,16 +11,17 @@ public:
     std::vector<Bar> advance(EventTime now);
     void invalidate(EventTime now); // discard partial bars and skip current minute
     std::optional<Bar> forming() const;
+    bool sealed(EventTime time) const { return time < sealed_through_; }
+    EventTime watermark() const { return watermark_; }
     std::uint64_t late() const { return late_; }
 private:
     struct Pending {
         Bar bar;
         std::tuple<EventTime,std::uint64_t> first, last;
-        std::size_t count{};
     };
     std::map<EventTime,Pending> pending_;
     std::chrono::milliseconds grace_;
-    EventTime watermark_{}, skip_until_{};
+    EventTime watermark_{}, skip_until_{}, sealed_through_{};
     std::uint64_t sequence_{}, late_{};
 };
 }

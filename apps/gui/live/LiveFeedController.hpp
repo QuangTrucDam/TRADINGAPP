@@ -14,11 +14,14 @@ class LiveFeedController final : public QObject {
     std::uint64_t setIndicatorPeriod(std::size_t);
     std::uint64_t startPaper(trading_app_cli::live::SessionConfiguration);
     std::uint64_t stopPaper();
-    trading_app_cli::live::Snapshot poll();
+    trading_app_cli::live::Snapshot poll(
+        std::chrono::milliseconds age = trading_app_cli::live::defaultQuoteAge);
 
   private:
     friend struct ControllerProbe;
-    trading_app_cli::live::Snapshot pollImpl(const std::function<void()> &afterCopy);
+    trading_app_cli::live::Snapshot pollImpl(
+        const std::function<void()> &afterCopy,
+        std::chrono::milliseconds age = trading_app_cli::live::defaultQuoteAge);
     std::unique_ptr<trading_app_cli::live::LivePipeline> pipeline_;
     trading_app_cli::live::Snapshot last_;
     std::uint64_t pending_command_{};

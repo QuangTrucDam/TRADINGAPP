@@ -37,6 +37,18 @@ namespace trading_app_desktop {
 using namespace trading_app_cli;
 using namespace trading_app_cli::live;
 namespace {
+QString channelText(ChannelStatus status) {
+    switch (status) {
+    case ChannelStatus::Awaiting: return "waiting";
+    case ChannelStatus::Active: return "received";
+    case ChannelStatus::Quiet: return "quiet / delayed";
+    case ChannelStatus::Unavailable: return "unavailable";
+    case ChannelStatus::Denied: return "permission denied";
+    case ChannelStatus::Limited: return "rate limited";
+    case ChannelStatus::Disabled: return "disabled";
+    }
+    return {};
+}
 QString stamp(EventTime time) {
     return QDateTime::fromMSecsSinceEpoch(
                std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch()).count(),
@@ -127,6 +139,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     u.indicator->setObjectName("liveIndicatorKind");
     u.period = spin(market, 2, 10000, 14);
     u.period->setObjectName("liveIndicatorPeriod");
+    u.period->setToolTip("A new period starts warm-up at the next completed bar. "
+                         "SMA and EMA need N closes. RSI needs N + 1.");
     u.indicator_value = new QLabel("Warming up on completed bars", market);
     u.indicator_value->setObjectName("liveIndicatorValue");
     indicator_row->addWidget(u.indicator);
@@ -406,7 +420,7 @@ void LiveTradingPage::startPaper() {
 }
 void LiveTradingPage::poll() {
     auto &u = *ui_;
-    auto s = controller_->poll();
+    auto s = controller_->poll(std::chrono::seconds(u.quote_age->value()));
     u.snapshot = s;
     if (s.published_ns && s.version != u.observed_version) {
         u.observed_version = s.version;
@@ -436,7 +450,12 @@ void LiveTradingPage::poll() {
     u.review->setEnabled(!gate_->busy() && !closing_);
     u.export_recording->setEnabled(!busy && s.replay_eligible && !s.recording.empty());
     u.performance->setEnabled(!s.session.empty());
-    u.connection->setText(QString::fromStdString(s.state));
+    u.connection->setText(s.channels.clock_fault ? QString("Clock fault · restart feed") : s.transport_healthy
+        ? QString("Connected · trades %1 · bid/ask %2%3")
+              .arg(channelText(s.trade_status), channelText(s.channels.quote_status),
+                   s.equity_feed ? " · reference " + channelText(s.channels.reference_status)
+                                 : s.channels.ack_ns ? " · book acknowledged" : " · awaiting book ack")
+        : QString::fromStdString(s.state));
     if (!s.session.empty())
         u.source->setText(QString::fromStdString(s.symbol + " · " + s.entitlement + " · " + s.unit));
     const auto now = s.synthetic ? s.logical_time : utcNow();
@@ -448,9 +467,11 @@ void LiveTradingPage::poll() {
                              .arg(price(s.last->price))
                              .arg(stamp(s.last->time))
                              .arg(age)
-                             .arg(age > 30 ? " / STALE" : ""));
+                             .arg(s.trade_status == ChannelStatus::Quiet ? " / QUIET" : ""));
     }
-    if (s.quote) {
+    if (s.quote_quality.blocked) {
+        u.quote->setText("Bid/ask blocked by invalid or conflicting data. Waiting for a newer quote.");
+    } else if (s.quote) {
         u.quote->setText(QString("Bid %1 / Ask %2 · %3")
                              .arg(price(s.quote->bid), price(s.quote->ask),
                                   s.quote->source_time ? stamp(*s.quote->source_time)
@@ -466,11 +487,13 @@ void LiveTradingPage::poll() {
     auto value = u.indicator->currentText() == "RSI"   ? s.rsi
                  : u.indicator->currentText() == "SMA" ? s.sma
                                                        : s.ema;
-    u.indicator_value->setText(QString("%1 (%2): %3 · %4 completed closes")
+    const auto needed = s.indicator_period + (u.indicator->currentText() == "RSI" ? 1 : 0);
+    u.indicator_value->setText(QString("%1 (%2): %3 · %4 closes since reset · %5 required")
                                    .arg(u.indicator->currentText())
                                    .arg(s.indicator_period)
                                    .arg(value ? QString::number(*value, 'f', 4) : "warming up")
-                                   .arg(s.warmup));
+                                   .arg(s.warmup)
+                                   .arg(needed));
     u.paper_state->setText(QString::fromStdString(s.paper.state + " · " + s.paper.blocked_reason));
     u.diagnostics->setText(
         QString("Input %1 · rejected %2 · duplicates %3\nLate/partial %4 · gaps %5 · reconnects %6\nQueue "

@@ -61,9 +61,23 @@ LivePipeline::~LivePipeline() {
     if (processor_.joinable())
         processor_.join();
 }
-Snapshot LivePipeline::snapshot() const {
-    std::lock_guard lock(mutex_);
-    return snapshot_;
+Snapshot LivePipeline::snapshot(std::chrono::milliseconds age) const {
+    auto copy = [&] {
+        std::lock_guard lock(mutex_);
+        return snapshot_;
+    }();
+    const auto steady = std::chrono::steady_clock::now();
+    const auto utc = std::max(copy.logical_time, utcNow());
+    const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(steady - origin_).count();
+    copy.paper_ready = copy.paperReadyAt(age, utc, steady);
+    copy.trade_status = !copy.channels.trade_ns ? ChannelStatus::Awaiting
+        : copy.channels.tradeActive(utc, now)
+            ? ChannelStatus::Active : ChannelStatus::Quiet;
+    if (copy.channels.quote_status == ChannelStatus::Active && copy.quote &&
+        (copy.equity_feed ? !freshQuote(*copy.quote, utc, now, age)
+                          : now - copy.quote->receipt_ns > 30000000000LL))
+        copy.channels.quote_status = ChannelStatus::Quiet;
+    return copy;
 }
 void LivePipeline::publish(Snapshot s) {
     std::lock_guard lock(mutex_);
@@ -155,7 +169,7 @@ void LivePipeline::network() noexcept {
             }
             input_.close();
         } else
-            runProviderStream(config_, input_, failure_.stop, overflow_, origin_, {}, nullptr, &failure_);
+            runProviderStream(config_, input_, failure_.stop, overflow_, origin_, {}, nullptr, &failure_, &verified_epoch_);
     } catch (const std::bad_alloc &) {
         failure_.report(FailureCause::Resource);
     } catch (...) {
@@ -229,7 +243,7 @@ void LivePipeline::runProcessor() {
     s.synthetic = config_.synthetic;
     s.state = "Connecting";
     s.recording = (std::filesystem::path(config_.recording_directory) / (session_ + ".jsonl")).string();
-    LiveProcessor processor(config_.symbol);
+    LiveProcessor processor(config_.symbol, config_.provider);
     TimingSeries queue_wait, core, receipt_commit, decision_submit;
     bool ended = false;
     auto &in_flight = command_in_flight_;
@@ -270,13 +284,22 @@ void LivePipeline::runProcessor() {
         s.rsi = p.rsi;
         s.warmup = p.warmup;
         s.indicator_period = p.indicator_period;
-        s.transport_healthy = p.connected && p.subscribed;
+        s.transport_healthy = p.connected;
+        const auto reference = s.channels.reference_status;
+        const auto reference_ns = s.channels.reference_ns;
+        s.channels = p.channels;
+        s.channels.reference_status = reference;
+        s.channels.reference_ns = reference_ns;
+        if (config_.provider == Provider::Finnhub && !config_.bidask_enabled && !config_.synthetic &&
+            !s.channels.quote_ns && !p.quote_quality.blocked)
+            s.channels.quote_status = ChannelStatus::Disabled;
         s.quote = p.quote;
         s.heartbeat = p.heartbeat;
         s.paper = p.paper;
         s.logical_time = p.now;
-        s.paper_ready = p.connected && p.subscribed && p.quote && config_.provider == Provider::Finnhub &&
-                        !p.failed && freshQuote(*p.quote, p.now, p.clock_ns, std::chrono::milliseconds(5000));
+        s.origin = origin_;
+        s.equity_feed = config_.provider == Provider::Finnhub && !p.failed && config_.symbol != "BTCUSDT";
+        s.quote_quality = p.quote_quality;
         s.queue_high = input_.highWater();
         s.performance.queue_wait = queue_wait.summary();
         s.performance.core_processing = core.summary();
@@ -326,6 +349,10 @@ void LivePipeline::runProcessor() {
             }
             const auto before = std::chrono::steady_clock::now();
             const auto result = processor.apply(i);
+            const auto &state = processor.state();
+            if (state.connected && state.channels.stable(config_.provider, i.time, i.clock_ns) &&
+                verified_epoch_.load() != state.quote_quality.epoch)
+                verified_epoch_.store(state.quote_quality.epoch);
             if (in_flight) {
                 const bool rejected = std::any_of(result.transitions.begin(), result.transitions.end(),
                     [](const auto &t) { return t.kind == "start_rejected"; });
@@ -353,9 +380,15 @@ void LivePipeline::runProcessor() {
         auto normalized = [&](Input::Kind kind, const Envelope &e) {
             Input i;
             i.kind = kind;
+            i.epoch = e.epoch;
+            i.receipt_utc = e.receipt_utc;
+            i.envelope_sequence = e.sequence;
             i.receipt_ns = e.receipt_ns;
-            i.clock_ns = std::max(e.receipt_ns, elapsed(origin_));
-            i.time = std::max(e.receipt_utc, utcNow());
+            const bool obsolete = e.epoch && kind != Input::Kind::Connected &&
+                                  e.epoch != processor.state().quote_quality.epoch;
+            i.clock_ns = std::max(obsolete ? std::int64_t{} : e.receipt_ns, elapsed(origin_));
+            i.dispatch_utc = utcNow();
+            i.time = obsolete ? *i.dispatch_utc : std::max(e.receipt_utc, *i.dispatch_utc);
             return i;
         };
         auto last_publish = std::chrono::steady_clock::now();
@@ -372,6 +405,7 @@ void LivePipeline::runProcessor() {
                 } else {
                     cmd.clock_ns = elapsed(origin_);
                     cmd.time = utcNow();
+                    cmd.dispatch_utc = cmd.time;
                 }
                 cmd.receipt_ns = cmd.clock_ns;
                 apply(cmd);
@@ -390,7 +424,10 @@ void LivePipeline::runProcessor() {
             auto before = elapsed(origin_);
             if (e.enqueued_ns > 0)
                 queue_wait.add(before - e.enqueued_ns);
-            if (e.kind == Envelope::Kind::Normalized) {
+            if (e.epoch && e.kind != Envelope::Kind::Connected &&
+                e.epoch != processor.state().quote_quality.epoch && e.kind != Envelope::Kind::Raw) {
+                apply(normalized(Input::Kind::Reject, e));
+            } else if (e.kind == Envelope::Kind::Normalized) {
                 auto i = inputFromJson(QJsonDocument::fromJson(QByteArray::fromStdString(e.text)).object());
                 if (i.kind == Input::Kind::End)
                     ended = true;
@@ -405,17 +442,31 @@ void LivePipeline::runProcessor() {
                 if (decoded.quote_unavailable) {
                     auto i = normalized(Input::Kind::Quote, e);
                     i.quote = LiveQuote{};
-                    i.reason = "Finnhub bid/ask unavailable: check entitlement, permissions and rate limit";
+                    i.quote->receipt_ns = e.receipt_ns;
+                    i.reason = decoded.http_status == 401 || decoded.http_status == 403
+                                   ? "bid/ask permission denied"
+                                   : decoded.http_status == 429 ? "bid/ask rate limited" : "bid/ask unavailable";
                     apply(i);
                 }
-                for (const auto &reason : decoded.reasons) {
-                    auto i = normalized(Input::Kind::Reject, e);
-                    i.reason = reason;
-                    apply(i);
-                }
-                for (const auto &trade : decoded.trades) {
-                    auto i = normalized(Input::Kind::Trade, e);
-                    i.trade = trade;
+                // A reply contains either a trade array or a single observation/control.
+                std::size_t trade = 0, reject = 0;
+                const auto rows = decoded.trades.size() + decoded.reasons.size();
+                for (std::size_t row = 0; row < rows; ++row) {
+                    const bool invalid = decoded.trades.empty() ||
+                        (reject < decoded.rejected_rows.size() && decoded.rejected_rows[reject] == row);
+                    auto i = normalized(!invalid ? Input::Kind::Trade :
+                        decoded.invalid_quote ? Input::Kind::Quote : Input::Kind::Reject, e);
+                    i.observation_index = row;
+                    if (invalid) {
+                        i.reason = decoded.reasons.at(reject++);
+                        i.discarded_batch = decoded.discarded_batch;
+                        if (decoded.invalid_quote) {
+                            i.quote = decoded.invalid_quote;
+                            i.quote->receipt_ns = e.receipt_ns;
+                        }
+                    } else {
+                        i.trade = decoded.trades.at(trade++);
+                    }
                     apply(i);
                 }
                 for (auto quote : decoded.quotes) {
@@ -424,19 +475,22 @@ void LivePipeline::runProcessor() {
                     i.quote = quote;
                     apply(i);
                 }
-                if (decoded.fatal) {
+                if (decoded.fatal && e.epoch == processor.state().quote_quality.epoch) {
                     auto i = normalized(Input::Kind::Failure, e);
                     i.reason = "provider rejected subscription";
                     apply(i);
                 }
             } else if (e.kind == Envelope::Kind::Reference) {
                 auto o = QJsonDocument::fromJson(QByteArray::fromStdString(e.text)).object();
+                s.channels.reference_status = ChannelStatus::Unavailable;
+                s.channels.reference_ns = e.receipt_ns;
                 auto price = o.value("c").toDouble();
                 auto seconds = o.value("t").toInteger();
                 if (std::isfinite(price) && price > 0 && price < 1e10 && seconds > 0 &&
                     seconds < 9000000000LL) {
                     auto units = price * usd_scale;
                     if (std::abs(units - std::round(units)) < 1e-5) {
+                        s.channels.reference_status = ChannelStatus::Active;
                         s.reference_price = Price{static_cast<std::int64_t>(std::round(units))};
                         s.reference_time = EventTime{std::chrono::seconds(seconds)};
                     }

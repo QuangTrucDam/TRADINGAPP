@@ -13,11 +13,11 @@ bool LiveBarBuilder::add(const Trade& t, std::uint64_t ingest) {
     if (!pending_.contains(start) && pending_.size() >= 4) throw std::runtime_error("bar window exceeded");
     auto& p = pending_[start];
     auto key = std::tuple{t.time,ingest};
-    if (!p.count) {
+    if (!p.bar.trade_count) {
         p.bar = Bar{start,start+std::chrono::minutes(1),t.price,t.price,t.price,t.price,0,0};
         p.first = p.last = key;
     }
-    if (p.count >= 1'000'000) throw std::runtime_error("bar trade count limit");
+    if (p.bar.trade_count >= 1'000'000) throw std::runtime_error("bar trade count limit");
     if (t.quantity_atoms > std::numeric_limits<std::int64_t>::max() - p.bar.volume_atoms)
         throw std::overflow_error("bar volume overflow");
     p.bar.volume_atoms += t.quantity_atoms;
@@ -25,11 +25,12 @@ bool LiveBarBuilder::add(const Trade& t, std::uint64_t ingest) {
     p.bar.low.units = std::min(p.bar.low.units,t.price.units);
     if (key < p.first) { p.first=key; p.bar.open=t.price; }
     if (key >= p.last) { p.last=key; p.bar.close=t.price; }
-    ++p.count; return true;
+    ++p.bar.trade_count; return true;
 }
 std::vector<Bar> LiveBarBuilder::advance(EventTime now) {
     // Advancing to complete UTC minute boundaries also seals empty intervals.
-    watermark_ = std::max(watermark_,EventTime{std::chrono::floor<std::chrono::minutes>(now-grace_)});
+    sealed_through_ = std::max(sealed_through_, EventTime{std::chrono::floor<std::chrono::minutes>(now-grace_)});
+    watermark_ = std::max(watermark_, sealed_through_);
     std::vector<Bar> out;
     while (!pending_.empty() && pending_.begin()->second.bar.end <= watermark_) {
         auto b=pending_.begin()->second.bar; b.sequence=++sequence_;

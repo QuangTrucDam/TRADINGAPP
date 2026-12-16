@@ -40,11 +40,38 @@ void validateSession(const SessionConfiguration &c) {
         !c.realtime_confirmed)
         throw std::invalid_argument("Invalid risk/timing configuration or real-time entitlement unconfirmed");
 }
+bool plausibleSource(EventTime source, EventTime receipt) {
+    // Subtract only ordered positive UTC values, including near the clock limit.
+    return source > EventTime{} && receipt >= EventTime{} &&
+           (source <= receipt || source - receipt <= std::chrono::seconds(1));
+}
+QuoteDecision classifyQuote(const LiveQuote &q, const std::optional<LiveQuote> &previous,
+                            Provider provider, EventTime now, std::int64_t ns) {
+    if (q.bid.units <= 0 || q.ask.units < q.bid.units || q.receipt_ns < 0 || q.receipt_ns > ns)
+        return QuoteDecision::Invalid;
+    const bool bookTicker = provider == Provider::Binance;
+    if (bookTicker) {
+        if (!q.update_id || q.source_time)
+            return QuoteDecision::Invalid;
+    } else if (!q.source_time || q.update_id || !plausibleSource(*q.source_time, now)) {
+        return QuoteDecision::InvalidTime;
+    }
+    if (!previous)
+        return QuoteDecision::Accept;
+    const auto order = bookTicker ? q.update_id <=> previous->update_id
+                                  : q.source_time <=> previous->source_time;
+    if (order < 0)
+        return QuoteDecision::Outdated;
+    if (order > 0)
+        return QuoteDecision::Accept;
+    return q.bid == previous->bid && q.ask == previous->ask ? QuoteDecision::Duplicate
+                                                           : QuoteDecision::Conflict;
+}
 bool freshQuote(const LiveQuote &q, EventTime now, std::int64_t ns, std::chrono::milliseconds age) {
-    auto limit = std::chrono::duration_cast<std::chrono::nanoseconds>(age).count();
-    return q.bid.units > 0 && q.ask.units >= q.bid.units && q.source_time &&
-           *q.source_time <= now + std::chrono::seconds(1) && *q.source_time >= now - age &&
-           ns >= q.receipt_ns && ns - q.receipt_ns <= limit;
+    using namespace std::chrono;
+    return age >= milliseconds(100) && age <= seconds(60) &&
+           classifyQuote(q, {}, Provider::Finnhub, now, ns) == QuoteDecision::Accept &&
+           now - *q.source_time <= age && nanoseconds(ns - q.receipt_ns) <= age;
 }
 LiveSession::LiveSession(SessionConfiguration c, std::string id)
     : config_(std::move(c)), id_(std::move(id)), account_(config_.initial_cash),
@@ -65,7 +92,7 @@ std::vector<Order> LiveSession::pendingOrders() const {
     return out;
 }
 bool LiveSession::ready(EventTime now, std::int64_t ns) const {
-    return running() && healthy_ && warmup_bars_ >= warmup(config_.strategy) && quote_ &&
+    return running() && healthy_ && trade_active_ && !quote_blocked_ && warmup_bars_ >= warmup(config_.strategy) && quote_ &&
            freshQuote(*quote_, now, ns, config_.quote_max_age);
 }
 void LiveSession::expire(PaperOrder &p, std::string reason) {
@@ -116,14 +143,16 @@ void LiveSession::onTrade(Price price, EventTime time) {
 void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, std::uint64_t seq) {
     latest_time_ = now;
     latest_ns_ = ns;
-    expireDue(ns);
-
-    bool duplicate = quote_ && q.bid == quote_->bid && q.ask == quote_->ask &&
-                     q.source_time == quote_->source_time && q.update_id == quote_->update_id;
-    if (quote_ && q.source_time && quote_->source_time && *q.source_time < *quote_->source_time)
+    const auto decision = classifyQuote(q, quote_, Provider::Finnhub, now, ns);
+    if (decision != QuoteDecision::Accept) {
+        if (decision != QuoteDecision::Duplicate && decision != QuoteDecision::Outdated)
+            blockQuote();
         return;
+    }
+    quote_blocked_ = false;
     quote_ = q;
-    if (duplicate || !running() || !healthy_ || !freshQuote(q, now, ns, config_.quote_max_age))
+    expireDue(ns);
+    if (!running() || !healthy_ || !trade_active_ || !freshQuote(q, now, ns, config_.quote_max_age))
         return;
     for (auto &p : orders_) {
         if (p.order.status != OrderStatus::Accepted || seq <= p.order.submission_dispatch_sequence ||
@@ -323,6 +352,8 @@ PaperSnapshot LiveSession::snapshot() const {
     s.blocked_reason = !running()                         ? state_
                        : !healthy_                        ? "feed continuity unavailable"
                        : warmup_bars_ < s.warmup_required ? "strategy warming up from new bars"
+                       : !trade_active_                   ? "trade stream quiet or delayed"
+                       : quote_blocked_                   ? "quote integrity unavailable"
                        : !quote_                          ? "waiting for fresh timestamped quote"
                        : !freshQuote(*quote_, latest_time_, latest_ns_, config_.quote_max_age)
                            ? "quote stale; new orders blocked"

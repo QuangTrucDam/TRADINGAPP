@@ -256,6 +256,17 @@ QJsonObject inputJson(const Input &i) {
                   {"clock_ns", number(i.clock_ns)},     {"receipt_ns", number(i.receipt_ns)},
                   {"reason", text(i.reason)},           {"session_id", text(i.session_id)},
                   {"period", number(i.period)}};
+    if (i.discarded_batch)
+        o["discarded_batch"] = true;
+    if (i.receipt_utc) {
+        o["receipt_utc_ns"] = number(i.receipt_utc->time_since_epoch().count());
+        o["envelope_sequence"] = number(i.envelope_sequence);
+        o["observation_index"] = number(i.observation_index);
+    }
+    if (i.dispatch_utc)
+        o["dispatch_utc_ns"] = number(i.dispatch_utc->time_since_epoch().count());
+    if (i.epoch)
+        o["epoch"] = number(i.epoch);
     if (i.trade)
         o["trade"] = tradeJson(*i.trade);
     if (i.quote)
@@ -274,6 +285,16 @@ Input inputFromJson(const QJsonObject &o) {
         throw std::invalid_argument("Invalid recorded event kind");
     i.kind = static_cast<Input::Kind>(kind);
     i.sequence = natural(o, "sequence");
+    i.discarded_batch = o.value("discarded_batch").toBool();
+    if (o.contains("receipt_utc_ns")) {
+        i.receipt_utc = time(o, "receipt_utc_ns");
+        i.envelope_sequence = natural(o, "envelope_sequence");
+        i.observation_index = natural(o, "observation_index");
+    }
+    if (o.contains("dispatch_utc_ns"))
+        i.dispatch_utc = time(o, "dispatch_utc_ns");
+    if (o.contains("epoch"))
+        i.epoch = natural(o, "epoch");
     i.command_id = natural(o, "command_id");
     i.time = time(o, "time");
     i.clock_ns = integer(o, "clock_ns");
@@ -357,6 +378,7 @@ ArchiveWriter::ArchiveWriter(const std::string &path, QJsonObject metadata, Reco
                              FailureState *failure) : recorder_(path, std::move(options), failure) {
     metadata["kind"] = "metadata";
     metadata["schema"] = 3;
+    metadata["market_data_policy"] = "R3";
     metadata["bar_interval_seconds"] = 60;
     metadata["grace_ms"] = 2000;
     metadata["calendar"] = "observed trade minutes only; source-time freshness required";
@@ -462,7 +484,10 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
     try {
         if (speed < 0 || speed > 10000)
             throw std::invalid_argument("Replay speed outside 0..10000");
-        LiveProcessor processor(string(archive.metadata, "symbol"));
+        const auto symbol = string(archive.metadata, "symbol");
+        const auto provider = archive.metadata.value("provider").toString();
+        LiveProcessor processor(symbol, provider == "binance" || (provider.isEmpty() && symbol == "BTCUSDT")
+                                            ? Provider::Binance : Provider::Finnhub);
         std::optional<std::int64_t> origin;
         for (const auto &step : archive.steps) {
             if (stop && stop->load()) {

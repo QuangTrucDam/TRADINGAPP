@@ -71,8 +71,10 @@ Trade parse(const QJsonObject &o, Provider provider, const std::string &symbol, 
         throw std::invalid_argument("timestamp outside receipt window");
     t.price.units = binance ? decimalAtoms(o.value("p").toString(), 4) : numberAtoms(o.value("p"), 4);
     t.quantity_atoms = binance ? decimalAtoms(o.value("q").toString(), 8) : numberAtoms(o.value("v"), 8);
-    if (t.price.units <= 0 || t.quantity_atoms <= 0)
-        throw std::invalid_argument("non-positive trade or price-only update");
+    if (t.price.units <= 0)
+        throw std::invalid_argument("non-positive trade price");
+    if (t.quantity_atoms <= 0)
+        throw std::invalid_argument("non-positive quantity or price-only update");
     if (binance)
         t.id = static_cast<std::uint64_t>(integer(o.value("t")));
     return t;
@@ -90,14 +92,16 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
     const auto type = o.value("type").toString();
     if (type == "quote_unavailable") {
         r.quote_unavailable = true;
+        r.http_status = o.value("status").toInt();
         return r;
     }
-    if ((provider == Provider::Binance && o.contains("u") && o.contains("b") && o.contains("a")) ||
+    if ((provider == Provider::Binance && o.value("e") != "trade" &&
+         (o.contains("u") || o.contains("b") || o.contains("a"))) ||
         (provider == Provider::Finnhub && type == "bidask")) {
+        LiveQuote q;
         try {
             if (o.value("s").toString().toStdString() != symbol)
                 throw std::invalid_argument("unexpected quote instrument");
-            LiveQuote q;
             if (provider == Provider::Binance) {
                 q.bid = {decimalAtoms(o.value("b").toString(), 4)};
                 q.ask = {decimalAtoms(o.value("a").toString(), 4)};
@@ -108,12 +112,19 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
                 auto ms = integer(o.value("t"));
                 if (ms <= 0 || ms > 9000000000000LL)
                     throw std::invalid_argument("invalid quote timestamp");
-                q.source_time = EventTime{std::chrono::milliseconds(ms)};
+                const EventTime source{std::chrono::milliseconds(ms)};
+                if (!plausibleSource(source, receipt))
+                    throw std::invalid_argument("future quote timestamp");
+                q.source_time = source;
             }
             if (q.bid.units <= 0 || q.ask.units < q.bid.units)
                 throw std::invalid_argument("crossed or nonpositive quote");
             r.quotes.push_back(q);
+        } catch (const std::bad_alloc &) {
+            throw;
         } catch (const std::exception &e) {
+            // Preserve parsed prices for timestamp diagnostics, never cache a bad source time.
+            r.invalid_quote = q;
             r.reasons.push_back(e.what());
         }
         return r;
@@ -129,8 +140,10 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
     }
     if (provider == Provider::Binance && o.contains("id") && o.contains("result")) {
         r.acknowledgement = o.value("id").toInteger() == 1 && o.value("result").isNull();
-        if (!r.acknowledgement)
+        if (!r.acknowledgement) {
             r.reasons.push_back("unexpected subscription response");
+            r.fatal = true;
+        }
         return r;
     }
     if (provider == Provider::Binance) {
@@ -140,6 +153,8 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
         }
         try {
             r.trades.push_back(parse(o, provider, symbol, receipt));
+        } catch (const std::bad_alloc &) {
+            throw;
         } catch (const std::exception &e) {
             r.reasons.push_back(e.what());
         }
@@ -150,17 +165,23 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
         }
         auto data = o.value("data").toArray();
         if (data.size() > 4096) {
+            r.discarded_batch = true;
             r.reasons.push_back("trade batch exceeds limit");
             return r;
         }
+        std::size_t row = 0;
         for (const auto &value : data) {
             try {
                 if (!value.isObject())
                     throw std::invalid_argument("invalid trade object");
                 r.trades.push_back(parse(value.toObject(), provider, symbol, receipt));
+            } catch (const std::bad_alloc &) {
+                throw;
             } catch (const std::exception &e) {
+                r.rejected_rows.push_back(row);
                 r.reasons.push_back(e.what());
             }
+            ++row;
         }
     }
     return r;

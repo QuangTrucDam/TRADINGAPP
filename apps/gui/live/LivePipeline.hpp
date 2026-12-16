@@ -19,7 +19,7 @@ class LivePipeline {
     LivePipeline &operator=(const LivePipeline &) = delete;
     void requestStop();
     bool finished() const { return network_done_ && processing_done_; }
-    Snapshot snapshot() const;
+    Snapshot snapshot(std::chrono::milliseconds age = defaultQuoteAge) const;
     void acknowledge(std::uint64_t through);
     std::uint64_t setIndicatorPeriod(std::size_t);
     std::uint64_t startPaper(SessionConfiguration);
@@ -62,7 +62,7 @@ class LivePipeline {
     std::mutex admission_;
     bool closed_{};
     std::uint64_t next_command_{};
-    std::atomic<std::uint64_t> consumed_{0};
+    std::atomic<std::uint64_t> consumed_{0}, verified_epoch_{0};
     std::atomic<bool> network_done_{false}, processing_done_{false}, overflow_{false};
     mutable std::mutex mutex_;
     Snapshot snapshot_, work_, fallback_;

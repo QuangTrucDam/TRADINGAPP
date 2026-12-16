@@ -74,14 +74,16 @@ std::uint64_t LiveFeedController::stopPaper() {
     pending_command_ = pipeline_->stopPaper();
     return pending_command_;
 }
-Snapshot LiveFeedController::poll() { return pollImpl({}); }
-Snapshot LiveFeedController::pollImpl(const std::function<void()> &afterCopy) {
+Snapshot LiveFeedController::poll(std::chrono::milliseconds age) {
+    return pollImpl({}, age);
+}
+Snapshot LiveFeedController::pollImpl(const std::function<void()> &afterCopy, std::chrono::milliseconds age) {
     if (pipeline_) {
-        last_ = pipeline_->snapshot();
+        last_ = pipeline_->snapshot(age);
         if (afterCopy)
             afterCopy();
         if (pipeline_->finished()) {
-            last_ = pipeline_->snapshot();
+            last_ = pipeline_->snapshot(age);
             pipeline_.reset();
             pending_command_ = 0;
         } else if (!last_.outcomes.empty()) {
