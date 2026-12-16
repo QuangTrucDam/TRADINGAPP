@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+prefix='@TRADING_OPENSSL_PREFIX@'
+for subdir in lib lib64; do
+    dir="$prefix/$subdir"
+    aliases='@CMAKE_CURRENT_BINARY_DIR@/qt-openssl'/"$subdir"
+    if [ -r "$dir/libssl.so.3" ] && [ -r "$dir/libcrypto.so.3" ]; then
+        export LD_LIBRARY_PATH="$aliases:$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        cd '@CMAKE_CURRENT_SOURCE_DIR@'
+        exec "$@"
+    fi
+done
+echo "Missing libssl.so.3 and/or libcrypto.so.3 under $prefix/{lib,lib64}. Configure -DTRADING_OPENSSL_PREFIX=..." >&2
+exit 78
