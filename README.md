@@ -80,46 +80,52 @@ future watcher, and notifies the main window through Qt signals.
 - Linux desktop environment.
 - C++20-capable compiler.
 - CMake 3.16 or newer, subject to the selected Qt kit's requirements.
-- Qt 6: **Core, Gui, Widgets, and Concurrent**.
-- Howard Hinnant **date v3.0.3** and a local OS timezone database.
+- Local timezone database, Howard Hinnant date v3.0.3 and Python 3 for CLI tests.
+- Live builds use ConcurrentQueue v1.0.4, Qt 6 Core, Network and WebSockets.
+  The desktop adds Gui, Widgets and Concurrent. Tested with Qt 6.5.3 and OpenSSL 3.
 
 ### Build and launch
 
-```bash
-git clone https://github.com/QuangTrucDam/TRADINGAPP.git
-cd TRADINGAPP
-```
-
-If the date dependency is not already present under `external/date`, obtain it:
+From the repository root, acquire missing sources once. Keep existing installations.
 
 ```bash
 mkdir -p external
-git clone --depth 1 --branch v3.0.3 \
-    https://github.com/HowardHinnant/date.git external/date
+test -d external/date || git clone --depth 1 --branch v3.0.3 https://github.com/HowardHinnant/date.git external/date
+test -d external/concurrentqueue || git clone --depth 1 --branch v1.0.4 https://github.com/cameron314/concurrentqueue.git external/concurrentqueue
+(cd external && sha256sum -c ../cmake/dependencies.sha256)
 ```
 
-Configure and build the desktop target:
+Check every digest before proceeding. Offline copies with matching files work too.
+Use CMake cache paths `DATE_SOURCE_DIR` and `CONCURRENTQUEUE_DIR` for alternative locations.
+
+Build the desktop application and CLI from the repository root.
 
 ```bash
-cmake -S . -B build \
-    -DTRADING_BUILD_GUI=ON \
-    -DBUILD_TESTING=OFF
-
-cmake --build build --target trading_gui -j2
-./build/trading_gui
+cmake -S . -B build-app -DBUILD_TESTING=OFF
+cmake --build build-app -j2
+./build-app/run-gui
 ```
 
-If CMake cannot locate Qt, add its actual desktop-kit prefix. For example:
+The regression suites are maintained separately. If you have the matching
+`tests/` directory, including `tests/live/`, enable them explicitly.
 
 ```bash
-cmake -S . -B build \
-    -DTRADING_BUILD_GUI=ON \
-    -DBUILD_TESTING=OFF \
-    -DCMAKE_PREFIX_PATH="$HOME/Qt/6.5.3/gcc_64"
+cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build-debug -j2
+(cd build-debug && ctest -N && ctest --output-on-failure)
+./build-debug/run-gui
 ```
 
-Adjust the example path to your installation. If using the project's QT_ROOT
-setting or environment override, ensure it points to the same intended Qt kit. CMake is the supported build method; no qmake project is maintained.
+The generated Linux launcher starts in the repository root for local `.env` and
+recordings. Set `-DTRADING_OPENSSL_PREFIX="$HOME/.local/openssl-3"` and
+`-DQT_ROOT="$HOME/Qt/6.5.3/gcc_64"` at configure time to override the default
+locations with your own paths. The QT_ROOT environment variable takes precedence.
+With tests enabled, run `(cd build-debug && ctest -V -R OfflineTLS)` to check the plugin offline.
+
+For historical libraries and CLI without Qt, configure a separate tree with
+`-DTRADING_BUILD_GUI=OFF -DTRADING_BUILD_LIVE=OFF`. For headless live builds
+disable only the GUI. Tests default off. The transport test requires loopback access.
+With testing enabled, run `./build-debug/M3PerformanceBench` separately from CTest.
 
 ### Run a backtest
 
@@ -162,15 +168,6 @@ The GUI's fee field is a **flat USD amount per fill**, not a percentage. Slippag
 Charts and account values update after the historical job finishes. Closing thewindow during a job waits for completion. The desktop currently limits jobs to 100,000 bars and displays the latest 5,000 execution records. Inputs are not persisted between launches.
 
 Backtest execution assumes full fills under the configured next-bar-open model. It does not reproduce order-book queue position, partial fills, or real network latency. Corporate-action handling is not implemented. Results are simulations, not evidence of executable profits.
-
-## Roadmap
-
-- Integrate a streaming trade/quote feed with connection and data-quality monitoring.
-- Build completed bars from live events and reuse existing bar-based strategies.
-- Add cooperative lifecycle control, pre-trade risk checks, and richer paper execution.
-- Record sessions for deterministic replay and compare historical/live behavior.
-- Measure processing latency, queue delay, throughput, and memory usage.
-- Extend toward order-book processing and tick-driven strategy interfaces.
 
 ## Author
 

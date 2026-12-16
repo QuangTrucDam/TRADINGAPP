@@ -1,5 +1,6 @@
 # Build output
 build/
+build-*/
 dist/
 out/
 target/
@@ -29,9 +30,26 @@ Thumbs.db
 .vscode/
 .idea/
 
-#other
-apps/cli
+# Local tasks, test sources, reports and dependency trees
 tasks/
-test_results/
 tests/
+test_results/
 external/
+audit/
+remediation/
+development/
+
+# Local tools and credentials
+.agents/
+.codex/
+.aws/
+*.key
+*.pem
+/data/*
+!/data/samples/
+
+# Required CMake inputs
+/cmake/*
+!/cmake/run-gui.in
+!/cmake/runtime.in
+!/cmake/dependencies.sha256
