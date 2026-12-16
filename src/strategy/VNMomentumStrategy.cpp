@@ -8,30 +8,29 @@
 
 namespace trading_app_cli {
 namespace {
-double computeScore(std::deque<Price>& closes, std::size_t lookback, double volFloor){
-    if(closes.size() != lookback+1)
+double simpleReturn(Price from, Price to) {
+    // Validated prices are positive, so their signed difference fits in int64_t.
+    // Subtract before conversion to retain even a one-unit move above 2^53.
+    return static_cast<double>(to.units - from.units) / static_cast<double>(from.units);
+}
+
+double computeScore(const std::deque<Price>& closes, std::size_t lookback, double volFloor) {
+    if (closes.size() != lookback + 1)
         throw std::logic_error("computeScore: incorrect window size");
 
-    const double p_now = closes.back().units;
-    const double p_pas = closes.front().units;
-
-    const double R = (p_now/p_pas)-1.0;
-
-    double sum{}, sum_sq{};
-    
-    for(std::size_t i=0;i<lookback;++i){
-        const double r=(closes[i+1].units/closes[i].units)-1.0;
-        sum+=r;
-        sum_sq+=r*r;
+    // Welford's centered sum of squares avoids subtracting nearly equal moments.
+    double mean = 0.0;
+    double m2 = 0.0;
+    for (std::size_t i = 1; i <= lookback; ++i) {
+        const double r = simpleReturn(closes[i - 1], closes[i]);
+        const double delta = r - mean;
+        mean += delta / static_cast<double>(i);
+        m2 += delta * (r - mean);
     }
 
-    const double mean = sum / static_cast<double>(lookback);
-    const double var = (sum_sq - static_cast<double>(lookback) * mean * mean)
-                       / static_cast<double>(lookback - 1);
-
-    double sigma = std::sqrt(std::max(0.0, var));
-    sigma = std::max(sigma, volFloor);
-    return R / sigma;
+    const double variance = m2 / static_cast<double>(lookback - 1);
+    const double sigma = std::max(std::sqrt(variance), volFloor);
+    return simpleReturn(closes.front(), closes.back()) / sigma;
 }
 } //namespace
 
