@@ -1,4 +1,6 @@
+#include "GuiCallback.hpp"
 #include "LiveTradingPage.hpp"
+#include <QScopeGuard>
 #include "LiveFeedController.hpp"
 #include "LiveMarketChart.hpp"
 #include "SessionReviewDialog.hpp"
@@ -258,7 +260,7 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     } catch (const std::exception &e) {
         u.message->setText(QString::fromUtf8(e.what()));
     }
-    connect(u.connect, &QPushButton::clicked, this, [this] {
+    connect(u.connect, &QPushButton::clicked, this, guiSlot([this] {
         try {
             demo_ = false;
             controller_->connectFeed(ui_->instrument->currentText(), ui_->bidask->isChecked());
@@ -267,47 +269,47 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
         } catch (const std::exception &e) {
             ui_->message->setText(QString::fromUtf8(e.what()));
         }
-    });
-    connect(u.disconnect, &QPushButton::clicked, this, [this] {
+    }));
+    connect(u.disconnect, &QPushButton::clicked, this, guiSlot([this] {
         controller_->disconnectFeed();
         ui_->disconnect->setEnabled(false);
-    });
-    connect(u.demo, &QPushButton::clicked, this, &LiveTradingPage::startDemo);
-    connect(u.start, &QPushButton::clicked, this, &LiveTradingPage::startPaper);
-    connect(u.stop, &QPushButton::clicked, this, [this] {
+    }));
+    connect(u.demo, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::startDemo));
+    connect(u.start, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::startPaper));
+    connect(u.stop, &QPushButton::clicked, this, guiSlot([this] {
         try {
             controller_->stopPaper();
         } catch (const std::exception &e) {
             ui_->message->setText(QString::fromUtf8(e.what()));
         }
-    });
-    connect(u.period, &QSpinBox::valueChanged, this, [this](int n) {
+    }));
+    connect(u.period, &QSpinBox::valueChanged, this, guiSlot<int>([this](int n) {
         try {
             controller_->setIndicatorPeriod(n);
         } catch (const std::exception &e) {
             ui_->message->setText(QString::fromUtf8(e.what()));
         }
-    });
-    connect(u.review, &QPushButton::clicked, this, [this] {
+    }));
+    connect(u.review, &QPushButton::clicked, this, guiSlot([this] {
         if (!review_)
             review_ = new SessionReviewDialog(gate_, this);
         if (ui_->snapshot.replay_eligible && !controller_->busy())
             review_->setRecordingPath(QString::fromStdString(ui_->snapshot.recording));
         review_->show();
         review_->raise();
-    });
-    connect(u.export_recording, &QPushButton::clicked, this, &LiveTradingPage::exportRecording);
-    connect(u.performance, &QPushButton::clicked, this, &LiveTradingPage::exportPerformance);
-    connect(u.instrument, &QComboBox::currentTextChanged, this, [this](const QString &symbol) {
+    }));
+    connect(u.export_recording, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::exportRecording));
+    connect(u.performance, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::exportPerformance));
+    connect(u.instrument, &QComboBox::currentTextChanged, this, guiSlot<const QString &>([this](const QString &symbol) {
         ui_->source->setText(symbol == "BTCUSDT" ? "Binance public spot · USDT / BTC"
                                                  : "Finnhub · confirm account coverage and delay");
         ui_->trade->setText("Last trade: —");
         ui_->quote->setText("Bid/ask: —");
         ui_->reference->clear();
         ui_->chart->setSnapshot({});
-    });
+    }));
     auto *timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, &LiveTradingPage::poll);
+    connect(timer, &QTimer::timeout, this, guiSlot(this, &LiveTradingPage::poll));
     timer->start(200);
     u.start->setEnabled(false);
     u.stop->setEnabled(false);
@@ -327,8 +329,8 @@ void LiveTradingPage::requestShutdown() {
 bool LiveTradingPage::eventFilter(QObject *watched, QEvent *event) {
     if (event->type() == QEvent::Close && isBusy()) {
         closing_ = true;
-        requestShutdown();
         event->ignore();
+        guiSlot([this] { requestShutdown(); })();
         return true;
     }
     return QWidget::eventFilter(watched, event);
@@ -339,19 +341,23 @@ void LiveTradingPage::startDemo() {
         return;
     }
     claimed_ = true;
+    auto rollback = qScopeGuard([this] {
+        gate_->release("live");
+        claimed_ = false;
+    });
     try {
         demo_ = true;
         ui_->instrument->setCurrentText("AAPL");
         controller_->connectDemo();
+        rollback.dismiss();
         ui_->message->setText("SYNTHETIC DEMO: accelerated generated inputs, scripted buy/sell, USD paper "
                               "account. This is not market data.");
-        poll();
     } catch (const std::exception &e) {
-        gate_->release("live");
-        claimed_ = false;
-        demo_ = false;
+        demo_ = controller_->busy();
         ui_->message->setText(QString::fromUtf8(e.what()));
+        return;
     }
+    poll();
 }
 void LiveTradingPage::startPaper() {
     if (!gate_->acquire("live")) {
@@ -359,6 +365,10 @@ void LiveTradingPage::startPaper() {
         return;
     }
     claimed_ = true;
+    auto rollback = qScopeGuard([this] {
+        gate_->release("live");
+        claimed_ = false;
+    });
     try {
         auto &u = *ui_;
         SessionConfiguration c;
@@ -386,13 +396,13 @@ void LiveTradingPage::startPaper() {
         c.maximum_order_notional = parseMoney(u.max_notional->text().toStdString());
         c.realtime_confirmed = u.realtime->isChecked();
         controller_->startPaper(std::move(c));
+        rollback.dismiss();
         u.message->setText("Start requested. Warm-up uses only new completed bars.");
-        poll();
     } catch (const std::exception &e) {
-        gate_->release("live");
-        claimed_ = false;
         ui_->message->setText(QString::fromUtf8(e.what()));
+        return;
     }
+    poll();
 }
 void LiveTradingPage::poll() {
     auto &u = *ui_;
@@ -544,11 +554,13 @@ void LiveTradingPage::exportRecording() {
     auto &s = ui_->snapshot;
     if (controller_->busy() || !s.replay_eligible)
         return;
+    const auto recording = QString::fromStdString(s.recording);
+    QPointer<LiveTradingPage> self(this);
     auto path = QFileDialog::getSaveFileName(this, "Export sealed session",
                                              QString::fromStdString(s.session) + ".jsonl", "JSONL (*.jsonl)");
-    if (path.isEmpty())
+    if (!self || path.isEmpty())
         return;
-    QFile source(QString::fromStdString(s.recording));
+    QFile source(recording);
     if (QFileInfo(source).absoluteFilePath() == QFileInfo(path).absoluteFilePath())
         return;
     QSaveFile destination(path);
@@ -609,9 +621,10 @@ void LiveTradingPage::exportPerformance() {
               "counts and actual paint-completion latency are unmeasured. Source timestamps are not one-way "
               "network latency. Synthetic accelerated inputs do not establish provider throughput. Paper "
               "fills ignore liquidity, queue position and impact.\n";
+    QPointer<LiveTradingPage> self(this);
     auto path = QFileDialog::getSaveFileName(this, "Export diagnostics report", "M3_live_diagnostics.md",
                                              "Markdown (*.md)");
-    if (path.isEmpty())
+    if (!self || path.isEmpty())
         return;
     QSaveFile file(path);
     auto bytes = report.toUtf8();

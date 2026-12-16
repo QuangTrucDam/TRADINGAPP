@@ -17,15 +17,18 @@ class SessionReviewDialog final : public QDialog {
   public:
     explicit SessionReviewDialog(SharedEngineGate gate, QWidget *parent = nullptr);
     ~SessionReviewDialog() override;
-    bool isBusy() const { return watcher_.isRunning(); }
-    void requestCancel();
+    bool isBusy() const { return claimed_; }
+    void requestCancel() noexcept;
+    void reject() override;
     void setRecordingPath(const QString &path);
 
   protected:
     void closeEvent(QCloseEvent *) override;
 
   private:
+    void releaseGate() noexcept;
     void run(bool audit);
+    void present();
     void finished();
     void runFaults();
     SharedEngineGate gate_;

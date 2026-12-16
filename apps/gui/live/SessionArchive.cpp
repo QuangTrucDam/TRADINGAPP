@@ -402,7 +402,9 @@ void ArchiveWriter::finish(const ProcessorState &state) {
     recorder_.close();
 }
 std::size_t ArchiveWriter::highWater() const { return recorder_.highWater(); }
-Archive loadArchive(const std::string &path) {
+Archive loadArchive(const std::string &path, const std::atomic<bool> *stop) {
+    if (stop && *stop)
+        throw std::runtime_error("Review cancelled");
     QFile file(text(path));
     if (!file.open(QIODevice::ReadOnly))
         throw std::runtime_error("Cannot open recording");
@@ -413,6 +415,8 @@ Archive loadArchive(const std::string &path) {
     std::uint64_t index = 0;
     bool terminal = false;
     while (!file.atEnd()) {
+        if (stop && *stop)
+            throw std::runtime_error("Review cancelled");
         auto line = file.readLine(1024 * 1024 + 1);
         if (line.size() > 1024 * 1024 || !line.endsWith('\n'))
             throw std::invalid_argument("Incomplete or oversized recording record");

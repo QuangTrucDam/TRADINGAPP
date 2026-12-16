@@ -1,3 +1,4 @@
+#include "GuiCallback.hpp"
 #include "BackTestingPage.hpp"
 #include "MarketChart.hpp"
 
@@ -24,6 +25,8 @@
 #include <QVBoxLayout>
 
 #include <QtConcurrent/QtConcurrentRun>
+#include <QScopeGuard>
+#include <QPointer>
 
 #include <exception>
 #include <stdexcept>
@@ -66,7 +69,7 @@ BackTestingPage::BackTestingPage(QWidget* parent, SharedEngineGate gate)
     connectUi();
     refreshInputs();
     auto* gateTimer = new QTimer(this);
-    connect(gateTimer, &QTimer::timeout, this, [this] { if (!busy_) refreshInputs(); });
+    connect(gateTimer, &QTimer::timeout, this, guiSlot([this] { if (!busy_) refreshInputs(); }));
     gateTimer->start(200);
 }
 
@@ -76,7 +79,7 @@ BackTestingPage::~BackTestingPage() {
     // A background job captures configuration and shared data,
     // not this page. Wait before destroying its watcher.
     watcher_.disconnect(this);
-    watcher_.waitForFinished();
+    finishWorker(watcher_);
     if (claimed_) gate_->release("backtest");
 }
 
@@ -370,74 +373,75 @@ void BackTestingPage::buildUi() {
 }
 
 void BackTestingPage::connectUi() {
-    connect(run_, &QPushButton::clicked, this, [this] {
+    connect(run_, &QPushButton::clicked, this, guiSlot([this] {
         startJob(true);
-    });
+    }));
 
-    connect(load_, &QPushButton::clicked, this, [this] {
+    connect(load_, &QPushButton::clicked, this, guiSlot([this] {
         startJob(false);
-    });
+    }));
 
-    connect(browse_, &QPushButton::clicked, this, [this] {
+    connect(browse_, &QPushButton::clicked, this, guiSlot([this] {
+        QPointer<BackTestingPage> self(this);
         const auto chosen = QFileDialog::getExistingDirectory(
             this,
             "Select historical dataset directory",
             directory_->text());
 
-        if (!chosen.isEmpty()) {
+        if (self && !chosen.isEmpty()) {
             directory_->setText(chosen);
         }
-    });
+    }));
 
     connect(
         resetChart_,
         &QPushButton::clicked,
         chart_,
-        &MarketChart::resetView);
+        guiSlot(chart_, &MarketChart::resetView));
 
     connect(
         &progressTimer_,
         &QTimer::timeout,
         this,
-        &BackTestingPage::onProgress);
+        guiSlot(this, &BackTestingPage::onProgress));
 
     connect(
         &watcher_,
         &QFutureWatcher<std::shared_ptr<ViewData>>::finished,
         this,
-        &BackTestingPage::onFinished);
+        guiSlot(this, &BackTestingPage::onFinished));
 
     connect(
         selector_,
         &QComboBox::currentIndexChanged,
         this,
-        &BackTestingPage::onInstrumentChanged);
+        guiSlot(this, &BackTestingPage::onInstrumentChanged));
 
     for (auto* edit : {cash_, fee_, directory_, timezone_}) {
         connect(
             edit,
             &QLineEdit::textChanged,
             this,
-            &BackTestingPage::refreshInputs);
+            guiSlot(this, &BackTestingPage::refreshInputs));
     }
 
     connect(
         strategy_,
         &QComboBox::currentIndexChanged,
         this,
-        &BackTestingPage::refreshInputs);
+        guiSlot(this, &BackTestingPage::refreshInputs));
 
     connect(
         lookback_,
         &QSpinBox::valueChanged,
         this,
-        &BackTestingPage::refreshInputs);
+        guiSlot(this, &BackTestingPage::refreshInputs));
 
     for (auto* edit : {directory_, timezone_}) {
-        connect(edit, &QLineEdit::textChanged, this, [this] {
+        connect(edit, &QLineEdit::textChanged, this, guiSlot([this] {
             clearDisplay();
             state_->setText("IDLE · data source changed");
-        });
+        }));
     }
 }
 
@@ -582,6 +586,7 @@ void BackTestingPage::refreshInputs() {
 void BackTestingPage::setBusy(bool busy) {
     if (!busy && claimed_) { gate_->release("backtest"); claimed_ = false; }
     busy_ = busy;
+    emit busyChanged(busy_);
 
     configCard_->setEnabled(!busy);
     selector_->setEnabled(!busy);
@@ -597,7 +602,6 @@ void BackTestingPage::setBusy(bool busy) {
         load_->setEnabled(false);
     }
 
-    emit busyChanged(busy_);
 }
 
 void BackTestingPage::present() {
@@ -765,13 +769,19 @@ void BackTestingPage::startJob(bool execute) {
 
         const auto capturedProgress = progress_;
 
-        watcher_.setFuture(QtConcurrent::run(
+        auto future = QtConcurrent::run(
             [config, execute, capturedProgress] {
                 return loadOrRun(
                     config,
                     execute,
                     capturedProgress);
-            }));
+            });
+        try {
+            watcher_.setFuture(future);
+        } catch (...) {
+            finishWorker(future);
+            throw;
+        }
     } catch (const std::exception& error) {
         progressTimer_.stop();
         setBusy(false);
@@ -782,6 +792,10 @@ void BackTestingPage::startJob(bool execute) {
 
         emit statusChanged(
             "Backtesting · invalid configuration");
+    } catch (...) {
+        progressTimer_.stop();
+        setBusy(false);
+        throw;
     }
 }
 
@@ -804,6 +818,7 @@ void BackTestingPage::onProgress() {
 }
 
 void BackTestingPage::onFinished() {
+    const auto notify = qScopeGuard(guiSlot([this] { emit jobFinished(); }));
     progressTimer_.stop();
     setBusy(false);
 
@@ -878,7 +893,6 @@ void BackTestingPage::onFinished() {
             "Backtesting · unexpected worker failure");
     }
 
-    emit jobFinished();
 }
 
 void BackTestingPage::onInstrumentChanged(int row) {

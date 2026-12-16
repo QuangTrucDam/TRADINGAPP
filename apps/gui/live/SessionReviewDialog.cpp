@@ -1,7 +1,10 @@
+#include "GuiCallback.hpp"
 #include "SessionReviewDialog.hpp"
 #include "core/FixedPoint.hpp"
 #include "live/SyntheticSession.hpp"
 #include <QCloseEvent>
+#include <QScopeGuard>
+#include <QPointer>
 #include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
@@ -48,24 +51,26 @@ SessionReviewDialog::SessionReviewDialog(SharedEngineGate gate, QWidget *parent)
     layout->addWidget(output_, 1);
     cancel_->setEnabled(false);
     export_->setEnabled(false);
-    connect(open_, &QPushButton::clicked, this, [this] {
+    connect(open_, &QPushButton::clicked, this, guiSlot([this] {
+        QPointer<SessionReviewDialog> self(this);
         auto path = QFileDialog::getOpenFileName(this, "Open recorded session", "recordings",
                                                  "JSONL sessions (*.jsonl)");
-        if (!path.isEmpty()) {
+        if (self && !path.isEmpty()) {
             path_ = path;
             status_->setText(path);
             output_->setPlainText("Ready for decision replay or independent ledger audit. "
                                   "Unfinished/corrupted files are rejected; they are never resumed.");
         }
-    });
-    connect(replay_, &QPushButton::clicked, this, [this] { run(false); });
-    connect(audit_, &QPushButton::clicked, this, [this] { run(true); });
+    }));
+    connect(replay_, &QPushButton::clicked, this, guiSlot([this] { run(false); }));
+    connect(audit_, &QPushButton::clicked, this, guiSlot([this] { run(true); }));
     connect(cancel_, &QPushButton::clicked, this, &SessionReviewDialog::requestCancel);
-    connect(faults_, &QPushButton::clicked, this, &SessionReviewDialog::runFaults);
-    connect(export_, &QPushButton::clicked, this, [this] {
+    connect(faults_, &QPushButton::clicked, this, guiSlot(this, &SessionReviewDialog::runFaults));
+    connect(export_, &QPushButton::clicked, this, guiSlot([this] {
+        QPointer<SessionReviewDialog> self(this);
         auto path = QFileDialog::getSaveFileName(this, "Export review report", "M3_review_report.md",
                                                  "Markdown (*.md)");
-        if (path.isEmpty())
+        if (!self || path.isEmpty())
             return;
         QFile file(path);
         if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
@@ -73,15 +78,20 @@ SessionReviewDialog::SessionReviewDialog(SharedEngineGate gate, QWidget *parent)
             status_->setText("Could not write report");
         else
             status_->setText("Report saved: " + path);
-    });
-    connect(&watcher_, &QFutureWatcher<ReviewResult>::finished, this, &SessionReviewDialog::finished);
+    }));
+    connect(&watcher_, &QFutureWatcher<ReviewResult>::finished, this, guiSlot(this, &SessionReviewDialog::finished));
 }
 SessionReviewDialog::~SessionReviewDialog() {
     requestCancel();
     watcher_.disconnect(this);
-    watcher_.waitForFinished();
-    if (claimed_)
+    finishWorker(watcher_);
+    releaseGate();
+}
+void SessionReviewDialog::releaseGate() noexcept {
+    if (claimed_) {
         gate_->release("review");
+        claimed_ = false;
+    }
 }
 void SessionReviewDialog::setRecordingPath(const QString &path) {
     if (!isBusy()) {
@@ -89,7 +99,15 @@ void SessionReviewDialog::setRecordingPath(const QString &path) {
         status_->setText(path);
     }
 }
-void SessionReviewDialog::requestCancel() {
+void SessionReviewDialog::reject() {
+    if (isBusy()) {
+        closing_ = true;
+        requestCancel();
+    } else {
+        QDialog::reject();
+    }
+}
+void SessionReviewDialog::requestCancel() noexcept {
     if (stop_)
         stop_->store(true);
 }
@@ -109,6 +127,12 @@ void SessionReviewDialog::run(bool audit) {
         return;
     }
     claimed_ = true;
+    auto rollback = qScopeGuard(guiSlot([this] {
+        releaseGate();
+        for (auto *b : {open_, replay_, audit_, faults_})
+            b->setEnabled(true);
+        cancel_->setEnabled(false);
+    }));
     stop_ = std::make_shared<std::atomic<bool>>(false);
     const auto stop = stop_;
     const auto path = path_.toStdString();
@@ -118,28 +142,46 @@ void SessionReviewDialog::run(bool audit) {
     cancel_->setEnabled(true);
     export_->setEnabled(false);
     status_->setText(audit ? "Auditing ledger…" : "Replaying recorded inputs…");
-    watcher_.setFuture(QtConcurrent::run([path, audit, speed, stop] {
+    auto future = QtConcurrent::run([path, audit, speed, stop] {
         ReviewResult result;
         try {
-            auto archive = loadArchive(path);
+            auto archive = loadArchive(path, stop.get());
             result = audit ? ledgerAudit(archive, stop.get()) : decisionReplay(archive, speed, stop.get());
             if (!audit)
                 result.report = replayPerformanceMarkdown(archive, result).toStdString();
         } catch (const std::exception &e) {
-            result.message = e.what();
+            result.cancelled = stop->load();
+            result.message = result.cancelled ? "Review cancelled" : e.what();
         }
         return result;
-    }));
+    });
+    try {
+        watcher_.setFuture(future);
+    } catch (...) {
+        requestCancel();
+        finishWorker(future);
+        throw;
+    }
+    rollback.dismiss();
 }
 void SessionReviewDialog::finished() {
-    auto r = watcher_.result();
-    if (claimed_) {
-        gate_->release("review");
-        claimed_ = false;
+    releaseGate();
+    if (closing_) {
+        close();
+        return;
     }
     for (auto *b : {open_, replay_, audit_, faults_})
         b->setEnabled(true);
     cancel_->setEnabled(false);
+    try {
+        present();
+    } catch (...) {
+        reportGuiFailure("review result");
+        status_->setText(QStringLiteral("FAILED · review result unavailable"));
+    }
+}
+void SessionReviewDialog::present() {
+    auto r = watcher_.result();
     status_->setText(QString(r.cancelled ? "CANCELLED · "
                              : r.passed  ? "PASS · "
                                          : "FAILED · ") +
@@ -169,8 +211,6 @@ void SessionReviewDialog::finished() {
         report_ += "\n" + QString::fromStdString(r.report);
     output_->setPlainText(report_);
     export_->setEnabled(!report_.isEmpty());
-    if (closing_)
-        close();
 }
 void SessionReviewDialog::runFaults() {
     if (isBusy())
@@ -179,8 +219,8 @@ void SessionReviewDialog::runFaults() {
         status_->setText("Another engine job is active");
         return;
     }
+    const auto release = qScopeGuard([this] { gate_->release("review"); });
     auto results = runFaultScenarios();
-    gate_->release("review");
     report_ =
         "# M3 deterministic fault scenarios\n\n| Scenario | Expected outcome | Result |\n|---|---|---|\n";
     bool ok = true;

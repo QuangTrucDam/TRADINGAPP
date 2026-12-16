@@ -35,7 +35,7 @@ class ArchiveWriter {
     QByteArray previous_ = QByteArray(64, '0');
     std::uint64_t records_{};
 };
-Archive loadArchive(const std::string &path);
+Archive loadArchive(const std::string &path, const std::atomic<bool> *stop = nullptr);
 struct ReviewResult {
     bool passed{}, cancelled{};
     std::string message, report;

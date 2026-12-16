@@ -1,3 +1,4 @@
+#include "GuiCallback.hpp"
 #include "LiveMarketChart.hpp"
 #include <QDateTime>
 #include <QPainter>
@@ -13,7 +14,7 @@ void LiveMarketChart::setSnapshot(const live::Snapshot &s) {
     unit_ = QString::fromStdString(s.unit);
     update();
 }
-void LiveMarketChart::paintEvent(QPaintEvent *) {
+void LiveMarketChart::paintEvent(QPaintEvent *) try {
     QPainter p(this);
     p.fillRect(rect(), QColor("#101922"));
     p.setRenderHint(QPainter::Antialiasing);
@@ -86,5 +87,7 @@ void LiveMarketChart::paintEvent(QPaintEvent *) {
     p.drawText(QPointF(area.left(), height() - 12), stamp(begin));
     p.drawText(QRectF(area.left(), height() - 30, area.width(), 25), Qt::AlignRight, stamp(end));
     p.drawText(12, static_cast<int>(volume.top() + 14), QString::number(vol / live::quantity_scale, 'g', 6));
+} catch (...) {
+    reportGuiFailure(__func__);
 }
 } // namespace trading_app_desktop

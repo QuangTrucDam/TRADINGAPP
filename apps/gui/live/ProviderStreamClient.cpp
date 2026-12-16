@@ -316,7 +316,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             clock.start(100);
             if (!stop)
                 socket.open(url);
-            if (!stop)
+            if (!stop && !recovering)
                 loop.exec();
         }
         clock.stop();
@@ -328,8 +328,12 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             break;
 
         // Only cancellation and backoff remain live. Never abort from inside a socket signal.
+        bool elapsed = false;
         QObject delay;
-        QObject::connect(&retry, &QTimer::timeout, &delay, [&loop] { loop.quit(); });
+        QObject::connect(&retry, &QTimer::timeout, &delay, [&loop, &elapsed] {
+            elapsed = true;
+            loop.quit();
+        });
         QObject::connect(&clock, &QTimer::timeout, &delay, [&stop, &loop] {
             if (stop)
                 loop.quit();
@@ -340,6 +344,8 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             loop.exec();
         retry.stop();
         clock.stop();
+        if (!elapsed)
+            break;
     }
     if (!overflow)
         send(Envelope::Kind::End, "user disconnect or transport failure");

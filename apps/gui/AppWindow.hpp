@@ -1,4 +1,5 @@
 #pragma once
+#include "GuiCallback.hpp"
 #include <QCloseEvent>
 #include <QMainWindow>
 #include <functional>
@@ -14,8 +15,8 @@ protected:
     void closeEvent(QCloseEvent* event) override {
         if (busy) {
             closeWhenFinished = true;
-            if (onDeferredClose) onDeferredClose();
             event->ignore();
+            if (onDeferredClose) guiSlot([this] { onDeferredClose(); })();
         } else event->accept();
     }
 };

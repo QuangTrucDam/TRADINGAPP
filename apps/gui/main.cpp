@@ -1,3 +1,4 @@
+#include "GuiCallback.hpp"
 #include "AppWindow.hpp"
 #include "backtest/BackTestingPage.hpp"
 #include "live/LiveTradingPage.hpp"
@@ -77,50 +78,50 @@ int main(int argc, char* argv[]) {
         backtestingButton,
         &QPushButton::clicked,
         workspaces,
-        [workspaces, backtestingPage, workspaceLabel] {
+        guiSlot([workspaces, backtestingPage, workspaceLabel] {
             workspaces->setCurrentWidget(backtestingPage);
             workspaceLabel->setText("Backtesting workspace");
-        });
+        }));
 
     QObject::connect(
         liveButton,
         &QPushButton::clicked,
         workspaces,
-        [workspaces, livePage, workspaceLabel] {
+        guiSlot([workspaces, livePage, workspaceLabel] {
             workspaces->setCurrentWidget(livePage);
             workspaceLabel->setText(
                 "Live Trading · market data and paper sessions");
-        });
+        }));
 
     auto status = std::make_shared<std::pair<QString, QString>>("Backtest: Idle", "Live: Disconnected");
     QObject::connect(livePage, &LiveTradingPage::statusChanged, &window,
-        [&window, status](const QString& message) {
+        guiSlot<const QString &>([&window, status](const QString& message) {
             status->second = message;
             window.statusBar()->showMessage(status->first + "  |  " + status->second);
-        });
+        }));
     QObject::connect(backtestingPage, &BackTestingPage::statusChanged, &window,
-        [&window, status](const QString& message) {
+        guiSlot<const QString &>([&window, status](const QString& message) {
             status->first = message;
             window.statusBar()->showMessage(status->first + "  |  " + status->second);
-        });
+        }));
 
     QObject::connect(
         backtestingPage,
         &BackTestingPage::busyChanged,
         &window,
-        [&window](bool busy) {
+        guiSlot<bool>([&window](bool busy) {
             window.busy = busy;
-        });
+        }));
 
     QObject::connect(
         backtestingPage,
         &BackTestingPage::jobFinished,
         &window,
-        [&window] {
+        guiSlot([&window] {
             if (window.closeWhenFinished) {
                 window.close();
             }
-        });
+        }));
 
     window.onDeferredClose = [backtestingPage] {
         backtestingPage->showClosingMessage();

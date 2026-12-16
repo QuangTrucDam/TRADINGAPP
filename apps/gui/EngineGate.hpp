@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <string_view>
 namespace trading_app_desktop {
 // GUI-thread-only admission gate. Feed observation does not acquire it.
 class EngineGate {
@@ -11,7 +12,7 @@ class EngineGate {
         owner_ = owner;
         return true;
     }
-    void release(const std::string &owner) {
+    void release(std::string_view owner) noexcept {
         if (owner_ == owner)
             owner_.clear();
     }

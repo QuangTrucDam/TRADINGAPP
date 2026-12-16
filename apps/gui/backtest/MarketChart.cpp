@@ -1,3 +1,4 @@
+#include "GuiCallback.hpp"
 #include "MarketChart.hpp"
 #include "core/FixedPoint.hpp"
 #include <QDateTime>
@@ -39,7 +40,7 @@ void MarketChart::resetView() {
     } else { start_ = 0; end_ = 1; }
     hoverX_ = -1; update();
 }
-void MarketChart::paintEvent(QPaintEvent*) {
+void MarketChart::paintEvent(QPaintEvent*) try {
     QPainter p(this); p.fillRect(rect(), QColor("#101922"));
     const QRectF area(72, 35, std::max(1, width() - 96), std::max(1, height() - 74));
     const QRectF price(area.left(), area.top(), area.width(), area.height() * .73);
@@ -121,12 +122,14 @@ void MarketChart::paintEvent(QPaintEvent*) {
     if (overflow) p.drawText(volume, Qt::AlignCenter, "Volume sum exceeds range; zoom in");
     p.drawText(QRectF(area.left(), area.bottom() + 6, area.width() / 2, 20), stamp(start_) + " UTC");
     p.drawText(QRectF(area.center().x(), area.bottom() + 6, area.width() / 2, 20), Qt::AlignRight, stamp(end_) + " UTC");
+} catch (...) {
+    reportGuiFailure(__func__);
 }
 void MarketChart::mousePressEvent(QMouseEvent* e) {
     if (e->button() == Qt::LeftButton) { dragging_ = true; previousX_ = e->position().x(); }
 }
 void MarketChart::mouseReleaseEvent(QMouseEvent*) { dragging_ = false; }
-void MarketChart::mouseMoveEvent(QMouseEvent* e) {
+void MarketChart::mouseMoveEvent(QMouseEvent* e) try {
     if (!data_ || data_->bars.empty()) return;
     hoverX_ = static_cast<int>(e->position().x());
     if (dragging_) {
@@ -148,6 +151,8 @@ void MarketChart::mouseMoveEvent(QMouseEvent* e) {
         QToolTip::showText(e->globalPosition().toPoint(), QString(text).replace("\\n", "\n"), this);
     }
     update();
+} catch (...) {
+    reportGuiFailure(__func__);
 }
 void MarketChart::wheelEvent(QWheelEvent* e) {
     if (!data_ || data_->bars.empty()) return;
