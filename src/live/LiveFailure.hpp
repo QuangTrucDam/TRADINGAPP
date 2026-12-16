@@ -27,6 +27,10 @@ inline const char *description(FailureCause cause) noexcept {
     }
 }
 
+struct RecordingProgress {
+    std::uint64_t produced{}, admitted{}, written{}, flushed{};
+};
+
 struct FailureState {
     std::atomic<bool> stop{false};
     std::atomic<FailureCause> first{FailureCause::None};

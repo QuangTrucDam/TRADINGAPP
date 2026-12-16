@@ -44,6 +44,7 @@ class LivePipeline {
     void network() noexcept;
     void process() noexcept;
     void runProcessor();
+    void settleRemaining();
     void complete(Snapshot &);
     void waitProducer();
     struct ProducerExit {

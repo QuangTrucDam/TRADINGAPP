@@ -21,6 +21,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QSplitter>
@@ -80,6 +81,7 @@ QSpinBox *spin(QWidget *p, int low, int high, int value) {
 }
 }
 struct LiveTradingPage::Ui {
+    QFutureWatcher<bool> exporting;
     QComboBox *instrument{}, *indicator{}, *strategy{};
     QLabel *source{}, *trade{}, *quote{}, *reference{}, *indicator_value{}, *connection{}, *diagnostics{},
         *message{}, *paper_state{};
@@ -271,8 +273,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
         auto env = readDotEnv(".env");
         u.bidask->setChecked(configuredValue(env, "FINNHUB_BIDASK_ENABLED") == "true");
         u.realtime->setChecked(configuredValue(env, "FINNHUB_REALTIME_CONFIRMED") == "true");
-    } catch (const std::exception &e) {
-        u.message->setText(QString::fromUtf8(e.what()));
+    } catch (const std::exception &) {
+        u.message->setText("Invalid local configuration");
     }
     connect(u.connect, &QPushButton::clicked, this, guiSlot([this] {
         try {
@@ -280,8 +282,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
             controller_->connectFeed(ui_->instrument->currentText(), ui_->bidask->isChecked());
             ui_->message->clear();
             poll();
-        } catch (const std::exception &e) {
-            ui_->message->setText(QString::fromUtf8(e.what()));
+        } catch (const std::exception &) {
+            ui_->message->setText("Feed unavailable. Check local credentials and configuration.");
         }
     }));
     connect(u.disconnect, &QPushButton::clicked, this, guiSlot([this] {
@@ -293,15 +295,15 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     connect(u.stop, &QPushButton::clicked, this, guiSlot([this] {
         try {
             controller_->stopPaper();
-        } catch (const std::exception &e) {
-            ui_->message->setText(QString::fromUtf8(e.what()));
+        } catch (const std::exception &) {
+            ui_->message->setText("Stop command unavailable");
         }
     }));
     connect(u.period, &QSpinBox::valueChanged, this, guiSlot<int>([this](int n) {
         try {
             controller_->setIndicatorPeriod(n);
-        } catch (const std::exception &e) {
-            ui_->message->setText(QString::fromUtf8(e.what()));
+        } catch (const std::exception &) {
+            ui_->message->setText("Indicator change unavailable");
         }
     }));
     connect(u.review, &QPushButton::clicked, this, guiSlot([this] {
@@ -328,13 +330,19 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     u.start->setEnabled(false);
     u.stop->setEnabled(false);
     u.export_recording->setEnabled(false);
+    connect(&u.exporting, &QFutureWatcher<bool>::finished, this, guiSlot([this] {
+        ui_->message->setText(ui_->exporting.result() ? "Verified session exported" :
+            "Export failed. Choose an unused filename. Partial files may remain.");
+    }));
 }
 LiveTradingPage::~LiveTradingPage() {
     requestShutdown();
+    ui_->exporting.disconnect(this);
+    finishWorker(ui_->exporting);
     if (claimed_)
         gate_->release("live");
 }
-bool LiveTradingPage::isBusy() const { return controller_->busy() || (review_ && review_->isBusy()); }
+bool LiveTradingPage::isBusy() const { return ui_->exporting.isRunning() || controller_->busy() || (review_ && review_->isBusy()); }
 void LiveTradingPage::requestShutdown() {
     controller_->disconnectFeed();
     if (review_)
@@ -366,9 +374,9 @@ void LiveTradingPage::startDemo() {
         rollback.dismiss();
         ui_->message->setText("SYNTHETIC DEMO: accelerated generated inputs, scripted buy/sell, USD paper "
                               "account. This is not market data.");
-    } catch (const std::exception &e) {
+    } catch (const std::exception &) {
         demo_ = controller_->busy();
-        ui_->message->setText(QString::fromUtf8(e.what()));
+        ui_->message->setText("Demo could not start");
         return;
     }
     poll();
@@ -412,8 +420,8 @@ void LiveTradingPage::startPaper() {
         controller_->startPaper(std::move(c));
         rollback.dismiss();
         u.message->setText("Start requested. Warm-up uses only new completed bars.");
-    } catch (const std::exception &e) {
-        ui_->message->setText(QString::fromUtf8(e.what()));
+    } catch (const std::exception &) {
+        ui_->message->setText("Check paper parameters, risk limits and real-time confirmation.");
         return;
     }
     poll();
@@ -448,7 +456,7 @@ void LiveTradingPage::poll() {
                         u.realtime->isChecked());
     u.stop->setEnabled(busy && (running || pending));
     u.review->setEnabled(!gate_->busy() && !closing_);
-    u.export_recording->setEnabled(!busy && s.replay_eligible && !s.recording.empty());
+    u.export_recording->setEnabled(!busy && !u.exporting.isRunning() && s.replay_eligible && !s.recording.empty());
     u.performance->setEnabled(!s.session.empty());
     u.connection->setText(s.channels.clock_fault ? QString("Clock fault · restart feed") : s.transport_healthy
         ? QString("Connected · trades %1 · bid/ask %2%3")
@@ -507,7 +515,9 @@ void LiveTradingPage::poll() {
             .arg(s.queue_high)
             .arg(s.performance.recorder_high)
             .arg(s.recording_ok ? "sealed" : busy ? "pending" : "incomplete")
-            .arg(QString::fromStdString(s.session), QString::fromStdString(s.recording),
+            .arg(QString::fromStdString(s.session), QString("Recorder steps produced %1, admitted %2, written %3, flushed %4")
+                     .arg(s.recording_progress.produced).arg(s.recording_progress.admitted)
+                     .arg(s.recording_progress.written).arg(s.recording_progress.flushed),
                  QString::fromStdString(s.error)));
     if (!busy && !s.session.empty()) {
         const auto &events = s.envelopes;
@@ -583,22 +593,9 @@ void LiveTradingPage::exportRecording() {
                                              QString::fromStdString(s.session) + ".jsonl", "JSONL (*.jsonl)");
     if (!self || path.isEmpty())
         return;
-    QFile source(recording);
-    if (QFileInfo(source).absoluteFilePath() == QFileInfo(path).absoluteFilePath())
-        return;
-    QSaveFile destination(path);
-    if (!source.open(QIODevice::ReadOnly) || !destination.open(QIODevice::WriteOnly)) {
-        ui_->message->setText("Could not open export files");
-        return;
-    }
-    while (!source.atEnd()) {
-        auto bytes = source.read(65536);
-        if (bytes.isEmpty() || destination.write(bytes) != bytes.size()) {
-            ui_->message->setText("Session export failed");
-            return;
-        }
-    }
-    ui_->message->setText(destination.commit() ? "Session exported" : "Session export failed");
+    ui_->exporting.setFuture(QtConcurrent::run([recording,path] {
+        return exportRecordingFiles(recording,path);
+    }));
 }
 void LiveTradingPage::exportPerformance() {
     const auto &s = ui_->snapshot;

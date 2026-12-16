@@ -25,7 +25,7 @@ SessionReviewDialog::SessionReviewDialog(SharedEngineGate gate, QWidget *parent)
     resize(1000, 700);
     auto *layout = new QVBoxLayout(this);
     status_ = new QLabel(
-        "Open a sealed schema-3 recording. Review never connects a provider or resumes an account.", this);
+        "Select the first .jsonl of a linked session or a legacy file. Review never connects a provider or resumes an account.", this);
     status_->setObjectName("reviewStatus");
     status_->setWordWrap(true);
     layout->addWidget(status_);
@@ -57,9 +57,9 @@ SessionReviewDialog::SessionReviewDialog(SharedEngineGate gate, QWidget *parent)
                                                  "JSONL sessions (*.jsonl)");
         if (self && !path.isEmpty()) {
             path_ = path;
-            status_->setText(path);
-            output_->setPlainText("Ready for decision replay or independent ledger audit. "
-                                  "Unfinished/corrupted files are rejected; they are never resumed.");
+            status_->setText("Recording selected");
+            output_->setPlainText("Both checks will run. "
+                                  "Incomplete files allow read-only prefix inspection only.");
         }
     }));
     connect(replay_, &QPushButton::clicked, this, guiSlot([this] { run(false); }));
@@ -73,11 +73,11 @@ SessionReviewDialog::SessionReviewDialog(SharedEngineGate gate, QWidget *parent)
         if (!self || path.isEmpty())
             return;
         QFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
             file.write(report_.toUtf8()) != report_.toUtf8().size())
             status_->setText("Could not write report");
         else
-            status_->setText("Report saved: " + path);
+            status_->setText("Report saved");
     }));
     connect(&watcher_, &QFutureWatcher<ReviewResult>::finished, this, guiSlot(this, &SessionReviewDialog::finished));
 }
@@ -96,7 +96,7 @@ void SessionReviewDialog::releaseGate() noexcept {
 void SessionReviewDialog::setRecordingPath(const QString &path) {
     if (!isBusy()) {
         path_ = path;
-        status_->setText(path);
+        status_->setText("Recording selected");
     }
 }
 void SessionReviewDialog::reject() {
@@ -145,13 +145,10 @@ void SessionReviewDialog::run(bool audit) {
     auto future = QtConcurrent::run([path, audit, speed, stop] {
         ReviewResult result;
         try {
-            auto archive = loadArchive(path, stop.get());
-            result = audit ? ledgerAudit(archive, stop.get()) : decisionReplay(archive, speed, stop.get());
-            if (!audit)
-                result.report = replayPerformanceMarkdown(archive, result).toStdString();
-        } catch (const std::exception &e) {
+            result = reviewRecording(path,speed,stop.get(),audit);
+        } catch (...) {
             result.cancelled = stop->load();
-            result.message = result.cancelled ? "Review cancelled" : e.what();
+            result.message = result.cancelled ? "Review cancelled" : "Review unavailable";
         }
         return result;
     });
@@ -183,7 +180,8 @@ void SessionReviewDialog::finished() {
 void SessionReviewDialog::present() {
     auto r = watcher_.result();
     status_->setText(QString(r.cancelled ? "CANCELLED · "
-                             : r.passed  ? "PASS · "
+                             : r.authoritative ? "VERIFIED · "
+                             : r.passed ? "COMPARISON · "
                                          : "FAILED · ") +
                      QString::fromStdString(r.message));
     report_ = QString("# M3 session review\n\n%1\n\nInput steps: %2. Audited/generated executions: %3.\n\n")

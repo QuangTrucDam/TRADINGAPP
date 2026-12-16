@@ -45,7 +45,8 @@ struct ProcessorState {
     bool connected{}, subscribed{}, failed{};
     std::uint64_t processed{}, trades{}, quotes{}, rejected{}, duplicates{}, gaps{}, reconnects{}, late{},
         command_ack{};
-    EventTime now{};
+    EventTime now{}, watermark{}, sealed_through{};
+    std::uint64_t indicator_resets{}, discarded_batches{};
     std::int64_t clock_ns{};
     std::optional<Trade> last;
     std::optional<LiveQuote> quote;

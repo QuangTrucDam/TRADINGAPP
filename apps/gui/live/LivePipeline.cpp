@@ -1,4 +1,5 @@
 #include "LivePipeline.hpp"
+#include "RecordingPrivacy.hpp"
 #include "ProviderNormalizer.hpp"
 #include "ProviderStreamClient.hpp"
 #include "SessionArchive.hpp"
@@ -183,6 +184,16 @@ void LivePipeline::waitProducer() {
     network_done_.wait(false);
 }
 
+void LivePipeline::settleRemaining() {
+    auto &receipts = work_.outcomes;
+    const auto consumed = consumed_.load();
+    std::erase_if(receipts, [consumed](const auto &o) { return o.id <= consumed; });
+    while (work_.command_ack < next_command_) {
+        const auto id = ++work_.command_ack;
+        receipts.push_back({id, id == command_in_flight_ ? CommandStatus::Failed : CommandStatus::Cancelled});
+    }
+}
+
 void LivePipeline::complete(Snapshot &s) {
     waitProducer();
     auto &counts = s.envelopes;
@@ -196,13 +207,8 @@ void LivePipeline::complete(Snapshot &s) {
     s.failure = failure_.first.load();
     s.secondary_failures = failure_.secondary.load();
     s.replay_eligible = s.recording_ok && !failure_.failed();
+    settleRemaining();
     auto &receipts = work_.outcomes;
-    const auto consumed = consumed_.load();
-    std::erase_if(receipts, [consumed](const auto &o) { return o.id <= consumed; });
-    while (work_.command_ack < next_command_) {
-        const auto id = ++work_.command_ack;
-        receipts.push_back({id, id == command_in_flight_ ? CommandStatus::Failed : CommandStatus::Cancelled});
-    }
     if (&s != &work_) {
         s.outcomes.swap(receipts);
         s.command_ack = work_.command_ack;
@@ -228,6 +234,7 @@ void LivePipeline::process() noexcept {
         }
         fallback_.envelopes = work_.envelopes;
         fallback_.recording_ok = work_.recording_ok;
+        fallback_.recording_progress = work_.recording_progress;
         complete(fallback_);
     }
     processing_done_ = true;
@@ -239,7 +246,8 @@ void LivePipeline::runProcessor() {
     s.session = session_;
     s.symbol = config_.symbol;
     s.unit = config_.provider == Provider::Binance ? "USDT / BTC" : "USD / shares";
-    s.entitlement = config_.entitlement;
+    s.entitlement = config_.synthetic ? "Synthetic demo" :
+        config_.provider == Provider::Binance ? "Public spot" : "Entitlement and delay unverified";
     s.synthetic = config_.synthetic;
     s.state = "Connecting";
     s.recording = (std::filesystem::path(config_.recording_directory) / (session_ + ".jsonl")).string();
@@ -319,12 +327,23 @@ void LivePipeline::runProcessor() {
         stage = FailureCause::Processing;
     };
     std::optional<ArchiveWriter> writer;
+    auto finalize = [&] {
+        waitProducer();
+        settleRemaining();
+        auto &c = s.envelopes;
+        c.admitted = input_.admitted();
+        c.rejected = input_.rejected();
+        c.offered = c.admitted + c.rejected;
+        c.discarded = c.admitted - c.processed - c.failed;
+        s.failure = failure_.first.load();
+        writer->finish(processor.state(), &s);
+    };
     try {
         auto &archive = writer.emplace(s.recording, QJsonObject{
                                {"session", QString::fromStdString(session_)},
                                {"symbol", QString::fromStdString(config_.symbol)},
                                {"provider", config_.provider == Provider::Binance ? "binance" : "finnhub"},
-                               {"entitlement", QString::fromStdString(config_.entitlement)},
+                               {"bidask_enabled", config_.bidask_enabled},
                                {"source_mode", config_.synthetic ? "synthetic_demo"
                                                : stream_         ? "injected_fixture"
                                                                  : "provider_stream"},
@@ -334,6 +353,7 @@ void LivePipeline::runProcessor() {
         auto apply = [&](Input i) {
             check();
             stage = FailureCause::Processing;
+            i.reason = safeReason(i.reason);
             const auto &prior = processor.state();
             i.sequence = prior.processed + 1;
             i.clock_ns = std::max(i.clock_ns, prior.clock_ns);
@@ -370,7 +390,7 @@ void LivePipeline::runProcessor() {
             try {
                 stage = FailureCause::Recording;
                 checkpoint(Stage::Record, &processor.state());
-                archive.step(i, result, processor.state());
+                archive.step(i, result, processor.state(), ns);
                 stage = FailureCause::Normalization;
             } catch (...) {
                 s.performance.recorder_overflows = archive.overflows();
@@ -412,6 +432,7 @@ void LivePipeline::runProcessor() {
             }
             if (prior_ack != s.command_ack)
                 update();
+            s.recording_progress = archive.progress();
             s.performance.recorder_depth = archive.depth();
             s.performance.recorder_high = archive.highWater();
             s.performance.recorder_overflows = archive.overflows();
@@ -548,9 +569,8 @@ void LivePipeline::runProcessor() {
         }
         stage = FailureCause::Recording;
         checkpoint(Stage::Finish);
-        archive.finish(processor.state());
-        while (!archive.done())
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        finalize();
+        archive.join();
         check();
         s.recording_ok = !archive.failed();
     } catch (const Interrupted &) {
@@ -562,11 +582,6 @@ void LivePipeline::runProcessor() {
         failure_.report(stage);
     }
     closeAdmission();
-    if (writer) {
-        s.performance.recorder_high = writer->highWater();
-        s.performance.recorder_overflows = writer->overflows();
-        writer.reset();
-    }
     s.settlement = Settlement::Settled;
     if (failure_.failed()) {
         s.settlement = Settlement::Unreconciled;
@@ -580,6 +595,21 @@ void LivePipeline::runProcessor() {
                 failure_.report(FailureCause::Cleanup);
             }
         }
+    }
+    if (writer) {
+        if (failure_.failed() && !writer->done()) {
+            try {
+                finalize();
+            } catch (...) {
+                failure_.report(FailureCause::Recording);
+            }
+        }
+        writer->join();
+        s.recording_progress = writer->progress();
+        s.performance.recorder_depth = writer->depth();
+        s.performance.recorder_high = writer->highWater();
+        s.performance.recorder_overflows = writer->overflows();
+        writer.reset();
     }
     const auto &paper = processor.state().paper;
     if (paper.pending || paper.reserved_cash.units || paper.reserved_shares || paper.state == "Running") {

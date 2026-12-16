@@ -110,14 +110,10 @@ if(TRADING_BUILD_LIVE)
         apps/gui/live/ProviderStreamClient.cpp
         apps/gui/live/LivePipeline.cpp 
         apps/gui/live/SessionArchive.cpp
+        apps/gui/live/SessionReader.cpp
         src/recording/SessionRecorder.cpp)
     target_include_directories(live_market_data PUBLIC src apps/gui/live "${CONCURRENTQUEUE_DIR}")
     target_link_libraries(live_market_data PUBLIC trading_live_core Qt6::Core Qt6::Network Qt6::WebSockets)
-    execute_process(COMMAND git describe --always --dirty WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        OUTPUT_VARIABLE M3_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-    if(NOT M3_REVISION)
-        set(M3_REVISION "source-archive")
-    endif()
     file(GLOB_RECURSE M3_SOURCE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/apps/gui/*.hpp" "${CMAKE_CURRENT_SOURCE_DIR}/apps/gui/*.cpp")
     list(SORT M3_SOURCE_FILES)
@@ -127,8 +123,26 @@ if(TRADING_BUILD_LIVE)
         file(RELATIVE_PATH source_name "${CMAKE_CURRENT_SOURCE_DIR}" "${source_file}")
         string(APPEND M3_SOURCE_DIGEST "${source_name}:${source_hash}\n")
     endforeach()
-    string(SHA256 M3_SOURCE_HASH "${M3_SOURCE_DIGEST}")
-    target_compile_definitions(live_market_data PRIVATE M3_SOURCE_HASH="${M3_SOURCE_HASH}" M3_BUILD_ID="${M3_REVISION}" M3_COMPILER_INFO="${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}-${CMAKE_BUILD_TYPE}")
+    # Globbing detects additions. Explicit dependencies also track edits to existing inputs.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${M3_SOURCE_FILES})
+    foreach(header concurrentqueue.h blockingconcurrentqueue.h lightweightsemaphore.h)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CONCURRENTQUEUE_DIR}/${header}")
+        file(SHA256 "${CONCURRENTQUEUE_DIR}/${header}" header_hash)
+        string(APPEND M3_SOURCE_DIGEST "${header}:${header_hash}\n")
+    endforeach()
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt" cmake_hash)
+    string(SHA256 M3_SOURCE_HASH "${M3_SOURCE_DIGEST}${cmake_hash}")
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" build_type)
+    set(compiler "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}-${CMAKE_BUILD_TYPE}")
+    # Record only the digest. Never embed arbitrary command-line options or paths.
+    set(options "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${build_type}}")
+    foreach(prefix CMAKE_CURRENT_SOURCE_DIR CMAKE_BINARY_DIR QT_ROOT CONCURRENTQUEUE_DIR)
+        string(REPLACE "${${prefix}}" "${prefix}" options "${options}")
+    endforeach()
+    string(SHA256 build_hash "${M3_SOURCE_HASH}|${compiler}|C++20|Qt${Qt6_VERSION}|${options}|${TRADING_BUILD_GUI}")
+    set_source_files_properties(apps/gui/live/SessionArchive.cpp PROPERTIES COMPILE_DEFINITIONS
+        "M3_SOURCE_HASH=\"${M3_SOURCE_HASH}\";M3_BUILD_ID=\"${build_hash}\";M3_COMPILER_INFO=\"${compiler}\"")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/recording-id" "${build_hash}\n")
     enable_warnings(live_market_data)
 endif()
 if(TRADING_BUILD_GUI)

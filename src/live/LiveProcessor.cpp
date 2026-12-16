@@ -17,6 +17,7 @@ void LiveProcessor::abortSession() {
 void LiveProcessor::invalidate(EventTime now) {
     builder_.invalidate(now);
     state_.bars.clear();
+    ++state_.indicator_resets;
     indicators_ = IndicatorSeries(state_.indicator_period);
     state_.forming.reset();
     state_.sma.reset();
@@ -33,6 +34,8 @@ void LiveProcessor::collect(ProcessingResult &out) {
         out.transitions.insert(out.transitions.end(), events.begin(), events.end());
         state_.paper = session_->snapshot();
     }
+    state_.watermark = builder_.watermark();
+    state_.sealed_through = builder_.sealedThrough();
     state_.forming = builder_.forming();
     state_.late = builder_.late();
     state_.sma = indicators_.sma;
@@ -287,6 +290,7 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         state_.error = in.reason;
         out.quality = "invalid_observation";
         if (in.discarded_batch) {
+            ++state_.discarded_batches;
             // Known loss on a live socket. Retain the epoch and book ordering key.
             ++state_.gaps;
             state_.subscribed = false;
@@ -339,6 +343,7 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
     case Input::Kind::Indicator:
         // The chart is a truncated view. Recursive seeds cannot be recovered from it.
         if (state_.indicator_period != in.period) {
+            ++state_.indicator_resets;
             indicators_ = IndicatorSeries(in.period);
             state_.indicator_period = in.period;
         }

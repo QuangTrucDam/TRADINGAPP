@@ -346,7 +346,10 @@ PaperSnapshot LiveSession::snapshot() const {
     s.rejected = rejections_;
     s.expired = expiries_;
     s.mark_time = mark_time_;
-    s.pending = pendingOrders().size();
+    for (const auto &order : orders_)
+        if (order.order.status == OrderStatus::Accepted)
+            s.pending_orders.push_back(order);
+    s.pending = s.pending_orders.size();
     s.warmup_required = warmup(config_.strategy);
     s.warmup_completed = warmup_bars_;
     s.blocked_reason = !running()                         ? state_

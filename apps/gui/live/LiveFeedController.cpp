@@ -12,9 +12,6 @@ void LiveFeedController::connectFeed(const QString &symbol, bool enable_bidask) 
     if (c.symbol != "BTCUSDT") {
         c.provider = Provider::Finnhub;
         c.api_key = configuredValue(env, "FINNHUB_API_KEY");
-        c.entitlement = configuredValue(env, "FINNHUB_ENTITLEMENT");
-        if (c.entitlement.empty())
-            c.entitlement = "Entitlement/delay unverified; confirm locally before paper trading";
         c.bidask_enabled = enable_bidask || configuredValue(env, "FINNHUB_BIDASK_ENABLED") == "true";
         auto polling = configuredValue(env, "FINNHUB_BIDASK_POLL_MS");
         if (!polling.empty()) {
@@ -41,7 +38,6 @@ void LiveFeedController::connectDemo() {
     c.provider = Provider::Finnhub;
     c.symbol = "AAPL";
     c.synthetic = true;
-    c.entitlement = "SYNTHETIC DEMO — generated trades/quotes, accelerated clock, scripted paper orders";
     auto env = readDotEnv(".env");
     auto dir = configuredValue(env, "LIVE_RECORDING_DIR");
     if (!dir.empty())

@@ -12,6 +12,7 @@ public:
     void invalidate(EventTime now); // discard partial bars and skip current minute
     std::optional<Bar> forming() const;
     bool sealed(EventTime time) const { return time < sealed_through_; }
+    EventTime sealedThrough() const { return sealed_through_; }
     EventTime watermark() const { return watermark_; }
     std::uint64_t late() const { return late_; }
 private:

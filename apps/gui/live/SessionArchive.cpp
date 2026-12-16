@@ -1,20 +1,61 @@
 #include "SessionArchive.hpp"
+#include "RecordingPrivacy.hpp"
 #include "core/FixedPoint.hpp"
 #include <QCryptographicHash>
 #include <QFile>
+#include <QDateTime>
+#include <QUuid>
+#include <QRegularExpression>
+#include <array>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSysInfo>
 #include <QThread>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <thread>
 namespace trading_app_cli::live {
 namespace {
-QJsonValue number(std::int64_t n) { return QString::number(n); }
+template<class T> QJsonValue number(T n) { return QString::number(n); }
+
+// Table order is the frozen v3 wire code. V4 always uses the explicit string.
+using K = Input::Kind;
+constexpr std::pair<K, const char *> kinds[] = {
+    {K::Connected,"connected"}, {K::Subscribed,"subscribed"}, {K::Heartbeat,"heartbeat"},
+    {K::Trade,"trade"}, {K::Quote,"quote"}, {K::Timer,"timer"}, {K::Gap,"gap"},
+    {K::Reject,"reject"}, {K::Start,"start"}, {K::Stop,"stop"}, {K::Indicator,"indicator"},
+    {K::End,"end"}, {K::Failure,"failure"}};
+constexpr std::pair<StrategyKind, const char *> strategies[] = {
+    {StrategyKind::DoNothing,"idle"}, {StrategyKind::Scripted,"scripted"},
+    {StrategyKind::Momentum,"momentum"}, {StrategyKind::VNMomentum,"vn_momentum"}};
+constexpr std::pair<OrderStatus, const char *> statuses[] = {
+    {OrderStatus::Submitted,"submitted"}, {OrderStatus::Accepted,"accepted"},
+    {OrderStatus::Filled,"filled"}, {OrderStatus::Rejected,"rejected"}, {OrderStatus::Expired,"expired"}};
+constexpr std::pair<ChannelStatus, const char *> channels[] = {
+    {ChannelStatus::Awaiting,"awaiting"}, {ChannelStatus::Active,"active"}, {ChannelStatus::Quiet,"quiet"},
+    {ChannelStatus::Unavailable,"unavailable"}, {ChannelStatus::Denied,"denied"},
+    {ChannelStatus::Limited,"limited"}, {ChannelStatus::Disabled,"disabled"}};
+
+QJsonValue wire(const auto &table, auto value, bool legacy = false) {
+    int code = 0;
+    for (auto [key, name] : table) {
+        if (key == value)
+            return legacy ? QJsonValue(code) : QJsonValue(name);
+        ++code;
+    }
+    throw UnsupportedArchive("Unsupported enum value");
+}
+auto decodeEnum(const auto &table, QJsonValue value) {
+    int code = 0;
+    for (auto [key, name] : table)
+        if (value.toInt(-1) == code++ || value.toString() == name)
+            return key;
+    throw UnsupportedArchive("Unsupported wire identifier");
+}
 std::int64_t integer(const QJsonObject &o, const char *key) {
     if (!o.value(key).isString())
         throw std::invalid_argument(std::string("Missing exact integer: ") + key);
@@ -25,10 +66,12 @@ std::int64_t integer(const QJsonObject &o, const char *key) {
     return n;
 }
 std::uint64_t natural(const QJsonObject &o, const char *key) {
-    auto n = integer(o, key);
-    if (n < 0)
-        throw std::invalid_argument("Negative unsigned archive field");
-    return static_cast<std::uint64_t>(n);
+    bool ok = false;
+    const auto value = o.value(key).toString();
+    const auto n = value.toULongLong(&ok);
+    if (!ok || value != QString::number(n))
+        throw std::invalid_argument("Invalid unsigned archive field");
+    return n;
 }
 QString text(const std::string &s) { return QString::fromStdString(s); }
 QByteArray canonical(QJsonObject o) { return QJsonDocument(o).toJson(QJsonDocument::Compact); }
@@ -70,8 +113,8 @@ QJsonObject quoteJson(const LiveQuote &q) {
         o["update_id"] = number(*q.update_id);
     return o;
 }
-QJsonObject barJson(const Bar &b) {
-    return {{"start", number(b.start.time_since_epoch().count())},
+QJsonObject barJson(const Bar &b, bool legacy) {
+    QJsonObject o{{"start", number(b.start.time_since_epoch().count())},
             {"end", number(b.end.time_since_epoch().count())},
             {"open", number(b.open.units)},
             {"high", number(b.high.units)},
@@ -79,6 +122,9 @@ QJsonObject barJson(const Bar &b) {
             {"close", number(b.close.units)},
             {"volume_atoms", number(b.volume_atoms)},
             {"sequence", number(b.sequence)}};
+    if (!legacy)
+        o["trade_count"] = number(b.trade_count);
+    return o;
 }
 QJsonObject portfolioJson(const PortfolioSnapshot &p) {
     QJsonArray positions;
@@ -101,17 +147,18 @@ QJsonObject portfolioJson(const PortfolioSnapshot &p) {
         out["unrealized"] = number(p.unrealized_pnl->units);
     return out;
 }
-QJsonObject orderJson(const PaperOrder &p) {
+QJsonObject orderJson(const PaperOrder &p, bool legacy) {
     const auto &o = p.order;
     return {{"id", number(o.id)},
             {"instrument", instrumentJson(o.request.instrument)},
-            {"strategy", text(o.request.strategy_id)},
+            {"strategy", legacy ? text(o.request.strategy_id) :
+                strategyIdentity(o.request.strategy_id,o.request.instrument.symbol)},
             {"side", o.request.side == Side::Buy ? "buy" : "sell"},
             {"quantity", number(o.request.quantity)},
-            {"status", static_cast<int>(o.status)},
+            {"status", wire(statuses, o.status, legacy)},
             {"time", number(o.submission_time.time_since_epoch().count())},
             {"sequence", number(o.submission_dispatch_sequence)},
-            {"reason", text(o.reason)},
+            {"reason", text(legacy ? o.reason : safeReason(o.reason))},
             {"protection", number(p.protection.units)},
             {"reserved_cash", number(p.reserved_cash.units)},
             {"reserved_shares", number(p.reserved_shares)},
@@ -129,10 +176,7 @@ PaperOrder orderFromJson(const QJsonObject &o) {
     p.order.id = natural(o, "id");
     p.order.request = {instrumentFromJson(o.value("instrument").toObject()), string(o, "strategy"), side(o),
                        integer(o, "quantity"), OrderType::Market};
-    int status = o.value("status").toInt(-1);
-    if (status < 0 || status > static_cast<int>(OrderStatus::Expired))
-        throw std::invalid_argument("Invalid order status");
-    p.order.status = static_cast<OrderStatus>(status);
+    p.order.status = decodeEnum(statuses, o.value("status"));
     p.order.submission_time = time(o, "time");
     p.order.submission_dispatch_sequence = natural(o, "sequence");
     p.order.submission_sequence = p.order.submission_dispatch_sequence;
@@ -166,8 +210,8 @@ ExecutionReport executionFromJson(const QJsonObject &o) {
             OrderStatus::Filled,
             {}};
 }
-QJsonObject paperJson(const PaperSnapshot &p) {
-    QJsonObject o{{"id", text(p.id)},
+QJsonObject paperJson(const PaperSnapshot &p, bool legacy) {
+    QJsonObject o{{"id", legacy ? text(p.id) : paperIdentity(p.id)},
                   {"state", text(p.state)},
                   {"reserved_cash", number(p.reserved_cash.units)},
                   {"reserved_shares", number(p.reserved_shares)},
@@ -185,9 +229,6 @@ QJsonObject paperJson(const PaperSnapshot &p) {
         o["mark_time"] = number(p.mark_time->time_since_epoch().count());
     return o;
 }
-QJsonObject wrap(QJsonObject body, std::uint64_t index, const QByteArray &previous) {
-    return {{"index", number(index)}, {"previous", QString::fromLatin1(previous)}, {"body", body}};
-}
 QByteArray digest(const QJsonObject &object) {
     return QCryptographicHash::hash(canonical(object), QCryptographicHash::Sha256).toHex();
 }
@@ -200,8 +241,8 @@ QJsonObject configurationJson(const SessionConfiguration &c) {
                                      {"quantity", number(d.quantity)}});
     return {{"instrument", instrumentJson(c.instrument)},
             {"initial_cash", number(c.initial_cash.units)},
-            {"strategy", static_cast<int>(c.strategy.kind)},
-            {"strategy_id", text(c.strategy.strategy_id)},
+            {"strategy", wire(strategies, c.strategy.kind)},
+            {"strategy_id", strategyIdentity(c.strategy.strategy_id,c.instrument.symbol)},
             {"lookback", number(c.strategy.lookback)},
             {"buy_quantity", number(c.strategy.buy_quantity)},
             {"threshold", c.strategy.threshold},
@@ -223,10 +264,7 @@ SessionConfiguration configurationFromJson(const QJsonObject &o) {
     SessionConfiguration c;
     c.instrument = instrumentFromJson(o.value("instrument").toObject());
     c.initial_cash = {integer(o, "initial_cash")};
-    auto kind = o.value("strategy").toInt(-1);
-    if (kind < 0 || kind > static_cast<int>(StrategyKind::VNMomentum))
-        throw std::invalid_argument("Invalid strategy kind");
-    c.strategy.kind = static_cast<StrategyKind>(kind);
+    c.strategy.kind = decodeEnum(strategies, o.value("strategy"));
     c.strategy.strategy_id = string(o, "strategy_id");
     c.strategy.lookback = natural(o, "lookback");
     c.strategy.buy_quantity = integer(o, "buy_quantity");
@@ -251,10 +289,10 @@ SessionConfiguration configurationFromJson(const QJsonObject &o) {
     return c;
 }
 QJsonObject inputJson(const Input &i) {
-    QJsonObject o{{"kind", static_cast<int>(i.kind)},   {"sequence", number(i.sequence)},
+    QJsonObject o{{"kind", wire(kinds, i.kind)},   {"sequence", number(i.sequence)},
                   {"command_id", number(i.command_id)}, {"time", number(i.time.time_since_epoch().count())},
                   {"clock_ns", number(i.clock_ns)},     {"receipt_ns", number(i.receipt_ns)},
-                  {"reason", text(i.reason)},           {"session_id", text(i.session_id)},
+                  {"reason", text(safeReason(i.reason))}, {"session_id", paperIdentity(i.session_id)},
                   {"period", number(i.period)}};
     if (i.discarded_batch)
         o["discarded_batch"] = true;
@@ -280,10 +318,7 @@ QJsonObject inputJson(const Input &i) {
 }
 Input inputFromJson(const QJsonObject &o) {
     Input i;
-    auto kind = o.value("kind").toInt(-1);
-    if (kind < 0 || kind > static_cast<int>(Input::Kind::Failure))
-        throw std::invalid_argument("Invalid recorded event kind");
-    i.kind = static_cast<Input::Kind>(kind);
+    i.kind = decodeEnum(kinds, o.value("kind"));
     i.sequence = natural(o, "sequence");
     i.discarded_batch = o.value("discarded_batch").toBool();
     if (o.contains("receipt_utc_ns")) {
@@ -326,23 +361,24 @@ Input inputFromJson(const QJsonObject &o) {
     }
     return i;
 }
-QJsonObject resultJson(const ProcessingResult &r) {
+QJsonObject resultJson(const ProcessingResult &r, bool legacy) {
     QJsonArray bars, events;
     for (const auto &b : r.bars)
-        bars.append(barJson(b));
+        bars.append(barJson(b, legacy));
     for (const auto &t : r.transitions) {
-        QJsonObject o{{"kind", text(t.kind)}, {"reason", text(t.reason)}};
+        const auto reason = legacy || t.kind == "decision" ? t.reason : safeReason(t.reason);
+        QJsonObject o{{"kind", text(t.kind)}, {"reason", text(reason)}};
         if (t.order)
-            o["order"] = orderJson(*t.order);
+            o["order"] = orderJson(*t.order, legacy);
         if (t.execution)
             o["execution"] = executionJson(*t.execution);
         events.append(o);
     }
     return {{"quality", text(r.quality)}, {"bars", bars}, {"events", events}};
 }
-QJsonObject stateJson(const ProcessorState &s) {
+QJsonObject stateJson(const ProcessorState &s, bool legacy) {
     QJsonObject o{{"feed_state", text(s.feed_state)},
-                  {"error", text(s.error)},
+                  {"error", text(legacy ? s.error : safeReason(s.error))},
                   {"connected", s.connected},
                   {"subscribed", s.subscribed},
                   {"failed", s.failed},
@@ -359,13 +395,45 @@ QJsonObject stateJson(const ProcessorState &s) {
                   {"clock_ns", number(s.clock_ns)},
                   {"indicator_period", number(s.indicator_period)},
                   {"warmup", number(s.warmup)},
-                  {"paper", paperJson(s.paper)}};
+                  {"paper", paperJson(s.paper,legacy)}};
+    if (!legacy) {
+        const auto &q = s.quote_quality;
+        o["quote_quality"] = QJsonObject{{"epoch",number(q.epoch)}, {"blocked",q.blocked},
+            {"accepted",number(q.accepted)}, {"duplicates",number(q.duplicates)},
+            {"outdated",number(q.outdated)}, {"conflicts",number(q.conflicts)},
+            {"invalid",number(q.invalid)}, {"invalid_time",number(q.invalid_time)}, {"obsolete",number(q.obsolete)}};
+        const auto &c = s.channels;
+        QJsonObject health{{"quote",wire(channels, c.quote_status)}, {"clock_fault",c.clock_fault},
+            {"require_trade",c.require_trade}, {"trade_active",c.tradeActive(s.now,s.clock_ns)}};
+        auto evidence = [&](const char *key, auto value) {
+            if (value)
+                health[key] = number(*value);
+        };
+        evidence("connected_ns",c.connected_ns);
+        evidence("ack_ns",c.ack_ns);
+        evidence("heartbeat_ns",c.heartbeat_ns);
+        evidence("first_trade_ns",c.first_trade_ns);
+        evidence("trade_ns",c.trade_ns);
+        evidence("quote_ns",c.quote_ns);
+        if (c.trade_time)
+            health["trade_time"] = number(c.trade_time->time_since_epoch().count());
+        o["channels"] = health;
+        o["watermark"] = number(s.watermark.time_since_epoch().count());
+        o["sealed_through"] = number(s.sealed_through.time_since_epoch().count());
+        o["indicator_resets"] = number(s.indicator_resets);
+        o["discarded_batches"] = number(s.discarded_batches);
+        QJsonArray pending;
+        for (const auto &order : s.paper.pending_orders)
+            pending.append(orderJson(order, false));
+        o["pending_orders"] = pending;
+        o["paper_gate"] = text(s.paper.blocked_reason);
+    }
     if (s.last)
         o["last"] = tradeJson(*s.last);
     if (s.quote)
         o["quote"] = quoteJson(*s.quote);
     if (s.forming)
-        o["forming"] = barJson(*s.forming);
+        o["forming"] = barJson(*s.forming, legacy);
     if (s.sma)
         o["sma"] = *s.sma;
     if (s.ema)
@@ -374,140 +442,185 @@ QJsonObject stateJson(const ProcessorState &s) {
         o["rsi"] = *s.rsi;
     return o;
 }
+namespace {
+QJsonObject policies() {
+    return {{"event","normalized-1"}, {"interpreter","dispatch-1"}, {"strategy","R1A"},
+            {"execution","paper-1"}, {"accounting","R1B"}, {"market_data","R3D"}};
+}
+}
+QJsonObject recordingMetadata(const QJsonObject &source) {
+    const bool crypto = source["provider"] == "binance";
+    QJsonObject m{{"schema",4}, {"kind","metadata"}, {"policies",policies()},
+        {"session",source["session"]}, {"symbol",source["symbol"]}, {"provider",source["provider"]},
+        {"asset",crypto ? "spot" : "equity"}, {"currency",crypto ? "USDT" : "USD"},
+        {"price_scale",number(usd_scale)}, {"money_scale",number(usd_scale)},
+        {"quantity_scale",number(quantity_scale)}, {"bar_interval_seconds",60}, {"grace_ms",2000},
+        {"source_mode",source["source_mode"]}, {"bidask_enabled",source["bidask_enabled"]},
+        {"bidask_poll_ms",source["bidask_poll_ms"]}, {"input_queue_capacity",source["input_queue_capacity"]},
+        {"entitlement",crypto ? "public" : "unverified"}, {"account","none_until_start"},
+        {"created_utc_ms",number(QDateTime::currentMSecsSinceEpoch())}, {"build_id",M3_BUILD_ID},
+        {"code_sha256",M3_SOURCE_HASH}, {"compiler",M3_COMPILER_INFO}, {"qt",qVersion()}};
+    validateMetadata(m);
+    return m;
+}
+void validateMetadata(const QJsonObject &m) {
+    if (m["schema"] != 4 || m["policies"] != policies() || m.contains("required"))
+        throw UnsupportedArchive("Unsupported schema, policy or required extension");
+    const auto crypto = m["provider"] == "binance";
+    static const QRegularExpression symbol("^[A-Z0-9:._/-]{1,64}\\z"), hash("^[a-f0-9]{64}\\z");
+    const auto session = QUuid(m["session"].toString());
+    if (m["kind"] != "metadata" || session.isNull() || session.toString(QUuid::WithoutBraces) != m["session"] ||
+        !symbol.match(m["symbol"].toString()).hasMatch() ||
+        (crypto ? m["symbol"] != "BTCUSDT" : m["provider"] != "finnhub") ||
+        m["currency"] != (crypto ? "USDT" : "USD") || m["asset"] != (crypto ? "spot" : "equity") ||
+        m["entitlement"] != (crypto ? "public" : "unverified") || m["account"] != "none_until_start" ||
+        m["price_scale"] != number(usd_scale) || m["money_scale"] != number(usd_scale) ||
+        m["quantity_scale"] != number(quantity_scale) || m["bar_interval_seconds"] != 60 || m["grace_ms"] != 2000 ||
+        !m["bidask_enabled"].isBool() || m["bidask_poll_ms"].toInt() < 2000 || m["bidask_poll_ms"].toInt() > 60000 ||
+        !natural(m,"input_queue_capacity") || !natural(m,"created_utc_ms") ||
+        !hash.match(m["build_id"].toString()).hasMatch() || !hash.match(m["code_sha256"].toString()).hasMatch() ||
+        m["compiler"].toString().isEmpty() || m["qt"].toString().isEmpty() ||
+        (m["source_mode"] != "synthetic_demo" && m["source_mode"] != "injected_fixture" &&
+         m["source_mode"] != "provider_stream"))
+        throw std::invalid_argument("Missing or invalid recording metadata");
+}
 ArchiveWriter::ArchiveWriter(const std::string &path, QJsonObject metadata, RecorderOptions options,
                              FailureState *failure) : recorder_(path, std::move(options), failure) {
-    metadata["kind"] = "metadata";
-    metadata["schema"] = 3;
-    metadata["market_data_policy"] = "R3";
-    metadata["bar_interval_seconds"] = 60;
-    metadata["grace_ms"] = 2000;
-    metadata["calendar"] = "observed trade minutes only; source-time freshness required";
-    metadata["mark_policy"] = "last observed nondecreasing source-time trade; frozen on stop";
-    metadata["execution_model"] = "long-only whole-share USD; subsequent fresh timestamped quotes; full "
-                                  "fill; protected price; flat fee";
-    metadata["indicator_policy"] =
-        "SMA n; SMA-seeded EMA 2/(n+1); Wilder RSI n+1 closes; flat=50; reset after integrity gap";
-    metadata["quantity_scale"] = number(quantity_scale);
-    metadata["price_scale"] = number(usd_scale);
-#ifndef M3_BUILD_ID
-#define M3_BUILD_ID "unknown"
-#endif
-    metadata["build_id"] = M3_BUILD_ID;
-#ifdef M3_COMPILER_INFO
-    metadata["compiler_info"] = M3_COMPILER_INFO;
-#endif
-#ifdef M3_SOURCE_HASH
-    metadata["code_sha256"] = M3_SOURCE_HASH;
-#endif
-    write(metadata);
+    write(recordingMetadata(metadata), RecordType::Metadata);
 }
-void ArchiveWriter::write(QJsonObject body) {
-    auto frame = wrap(body, records_, previous_);
-    auto hash = digest(frame);
-    frame["sha256"] = QString::fromLatin1(hash);
-    if (!recorder_.append(canonical(frame).toStdString()))
+void ArchiveWriter::write(QJsonObject body, RecordType type) {
+    if (closed_ || !recorder_.append({canonical(body),type}))
         throw std::runtime_error("Audit recorder unavailable/overflow");
-    previous_ = hash;
-    ++records_;
 }
-void ArchiveWriter::step(const Input &in, const ProcessingResult &result, const ProcessorState &state) {
-    write({{"kind", "step"},
-           {"input", inputJson(in)},
-           {"output", resultJson(result)},
-           {"commit", stateJson(state)}});
+namespace {
+QString commandResult(const Input &i, const ProcessingResult &r) {
+    if (!i.command_id)
+        return "none";
+    for (const auto &event : r.transitions)
+        if (event.kind == "start_rejected")
+            return "rejected";
+    return "applied";
 }
-void ArchiveWriter::finish(const ProcessorState &state) {
-    write({{"kind", "terminal"},
-           {"complete", true},
-           {"steps", number(state.processed)},
-           {"final", stateJson(state)}});
+}
+void ArchiveWriter::step(const Input &in, const ProcessingResult &result, const ProcessorState &state,
+                         std::optional<std::int64_t> processing_ns) {
+    if (ended_ || in.sequence != recorder_.progress().admitted + 1 || state.processed != in.sequence)
+        throw std::invalid_argument("Non-contiguous processor dispatch");
+    QJsonObject body{{"kind","step"}, {"input",inputJson(in)}, {"output",resultJson(result)},
+                     {"command",commandResult(in,result)}, {"commit",stateJson(state)}};
+    if (processing_ns)
+        body["processing_ns"] = number(*processing_ns);
+    write(body,RecordType::Step);
+    ended_ = in.kind == K::End;
+}
+void ArchiveWriter::finish(const ProcessorState &state, const Snapshot *snapshot) {
+    const auto failure = snapshot ? snapshot->failure :
+        state.failed ? FailureCause::Processing : FailureCause::None;
+    const bool success = failure == FailureCause::None && !state.failed;
+    const auto admitted = recorder_.progress().admitted;
+    if (success && (!ended_ || state.processed != admitted || state.paper.pending ||
+                    state.paper.reserved_cash.units || state.paper.reserved_shares))
+        throw std::invalid_argument("Unsettled terminal state");
+    QJsonObject end{{"kind","terminal"}, {"complete",success}, {"steps",number(admitted)},
+                    {"final",stateJson(state)}, {"failure",description(failure)}};
+    if (snapshot) {
+        const auto &c = snapshot->envelopes;
+        end["envelopes"] = QJsonObject{{"offered",number(c.offered)}, {"admitted",number(c.admitted)},
+            {"processed",number(c.processed)}, {"rejected",number(c.rejected)},
+            {"discarded",number(c.discarded)}, {"failed",number(c.failed)}};
+        end["last_command"] = number(snapshot->command_ack);
+        end["recorder_rejected"] = number(recorder_.overflows());
+        end["settlement"] = snapshot->settlement == Settlement::Unreconciled ? "unreconciled" : "settled";
+        QJsonArray receipts;
+        for (const auto &o : snapshot->outcomes) {
+            if (o.status == CommandStatus::Cancelled || o.status == CommandStatus::Failed)
+                receipts.append(QJsonObject{{"id",number(o.id)},
+                    {"status",o.status == CommandStatus::Failed ? "failed" : "cancelled"}});
+        }
+        end["undispatched"] = receipts;
+        if (!success) {
+            QJsonArray pending;
+            for (const auto &o : snapshot->outcomes) {
+                const auto status = o.status == CommandStatus::Failed ? "failed" :
+                    o.status == CommandStatus::Cancelled ? "cancelled" :
+                    o.status == CommandStatus::Rejected ? "rejected" : "applied";
+                pending.append(QJsonObject{{"id",number(o.id)},{"status",status}});
+            }
+            end["outstanding_receipts"] = pending;
+        }
+    }
+    write(end,success ? RecordType::Complete : RecordType::Failed);
+    closed_ = true;
     recorder_.close();
 }
 std::size_t ArchiveWriter::highWater() const { return recorder_.highWater(); }
-Archive loadArchive(const std::string &path, const std::atomic<bool> *stop) {
-    if (stop && *stop)
-        throw std::runtime_error("Review cancelled");
-    QFile file(text(path));
-    if (!file.open(QIODevice::ReadOnly))
-        throw std::runtime_error("Cannot open recording");
-    if (file.size() > 64 * 1024 * 1024)
-        throw std::invalid_argument("Recording exceeds 64 MiB reader limit");
-    Archive out;
-    QByteArray previous(64, '0');
-    std::uint64_t index = 0;
-    bool terminal = false;
-    while (!file.atEnd()) {
-        if (stop && *stop)
-            throw std::runtime_error("Review cancelled");
-        auto line = file.readLine(1024 * 1024 + 1);
-        if (line.size() > 1024 * 1024 || !line.endsWith('\n'))
-            throw std::invalid_argument("Incomplete or oversized recording record");
-        QJsonParseError error;
-        auto doc = QJsonDocument::fromJson(line, &error);
-        if (error.error != QJsonParseError::NoError || !doc.isObject())
-            throw std::invalid_argument("Malformed recording record");
-        auto frame = doc.object();
-        auto hash = frame.take("sha256").toString().toLatin1();
-        if (terminal || natural(frame, "index") != index ||
-            frame.value("previous").toString().toLatin1() != previous || digest(frame) != hash)
-            throw std::invalid_argument("Recording hash chain/order mismatch");
-        previous = hash;
-        ++index;
-        auto body = frame.value("body").toObject();
-        auto kind = body.value("kind").toString();
-        if (index == 1) {
-            if (kind != "metadata" || body.value("schema").toInt() != 3 || !body.value("symbol").isString())
-                throw std::invalid_argument("Unsupported recording schema/metadata");
-            out.metadata = body;
-        } else if (kind == "step")
-            out.steps.push_back(body);
-        else if (kind == "terminal") {
-            terminal = true;
-            out.terminal = body;
-        } else
-            throw std::invalid_argument("Unexpected recording record");
+namespace {
+struct Difference { std::string message; };
+std::string evidence(const QJsonValue &v) {
+    if (v.isUndefined())
+        return "missing";
+    if (v.isBool())
+        return v.toBool() ? "true" : "false";
+    if (v.isDouble())
+        return QString::number(v.toDouble(),'g',17).toStdString();
+    if (v.isString()) {
+        static const QRegularExpression numeric("^-?[0-9]{1,20}\\z");
+        if (numeric.match(v.toString()).hasMatch())
+            return v.toString().toStdString();
     }
-    if (!terminal || !out.terminal.value("complete").toBool() ||
-        natural(out.terminal, "steps") != out.steps.size())
-        throw std::invalid_argument("Unfinished recording: review only; automatic resume unsupported");
-    std::uint64_t sequence = 0;
-    for (const auto &step : out.steps)
-        if (natural(step.value("input").toObject(), "sequence") != ++sequence)
-            throw std::invalid_argument("Missing recorded input position");
-    return out;
+    return "sha256/" + digest({{"value",v}}).left(16).toStdString();
+}
+// Field names come from locally generated state. Never echo arbitrary archive keys or text.
+void compare(const std::string &key, QJsonValue recorded, QJsonValue actual) {
+    if (recorded == actual)
+        return;
+    if (recorded.isObject() && actual.isObject()) {
+        const auto expected = recorded.toObject(), generated = actual.toObject();
+        for (auto it = generated.begin(); it != generated.end(); ++it)
+            compare(key + "." + it.key().toStdString(), expected[it.key()], it.value());
+    } else if (recorded.isArray() && actual.isArray()) {
+        const auto expected = recorded.toArray(), generated = actual.toArray();
+        for (qsizetype j=0; j<std::min(expected.size(),generated.size()); ++j)
+            compare(key + "[" + std::to_string(j) + "]",expected[j],generated[j]);
+        compare(key+".length",expected.size(),generated.size());
+    }
+    throw Difference{key + " expected " + evidence(recorded) + " actual " + evidence(actual)};
+}
+QString identity(const Archive &a) {
+    QUuid id(a.metadata["session"].toString());
+    return id.isNull() ? "unknown" : id.toString(QUuid::WithoutBraces);
+}
+std::string position(const Archive &a, const Input &i) {
+    return QString("session %1 segment %2 record %3 dispatch %4 %5 UTC ns %6 ")
+        .arg(identity(a)).arg(a.segment).arg(a.record).arg(i.sequence)
+        .arg(wire(kinds,i.kind).toString()).arg(i.time.time_since_epoch().count()).toStdString();
+}
 }
 ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bool> *stop,
                             const std::function<void(const ProcessorState &)> &progress) {
     ReviewResult result;
+    std::string where;
     auto start = std::chrono::steady_clock::now();
     TimingSeries timings;
     try {
-        if (speed < 0 || speed > 10000)
+        if (!std::isfinite(speed) || speed < 0 || speed > 10000)
             throw std::invalid_argument("Replay speed outside 0..10000");
+        const bool legacy = archive.metadata["schema"] == 3;
         const auto symbol = string(archive.metadata, "symbol");
         const auto provider = archive.metadata.value("provider").toString();
         LiveProcessor processor(symbol, provider == "binance" || (provider.isEmpty() && symbol == "BTCUSDT")
                                             ? Provider::Binance : Provider::Finnhub);
         std::optional<std::int64_t> origin;
-        for (const auto &step : archive.steps) {
-            if (stop && stop->load()) {
-                result.cancelled = true;
-                result.message = "Review cancelled";
-                result.state = processor.state();
-                return result;
-            }
+        visitSteps(archive, [&](const QJsonObject &step, const Archive &location) {
             auto input = inputFromJson(step.value("input").toObject());
+            where = position(location,input);
             if (!origin)
                 origin = input.clock_ns;
             if (speed > 0) {
-                auto due = start + std::chrono::nanoseconds(
-                                       static_cast<std::int64_t>((input.clock_ns - *origin) / speed));
-                while (std::chrono::steady_clock::now() < due) {
-                    if (stop && stop->load()) {
-                        result.cancelled = true;
-                        result.message = "Review cancelled";
-                        return result;
-                    }
+                const auto due = std::chrono::duration<double>(std::chrono::nanoseconds(input.clock_ns - *origin)) / speed;
+                while (std::chrono::steady_clock::now() - start < due) {
+                    if (stop && stop->load())
+                        throw Difference{"cancelled"};
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             }
@@ -515,24 +628,31 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
             auto output = processor.apply(input);
             auto after = std::chrono::steady_clock::now();
             timings.add(std::chrono::duration_cast<std::chrono::nanoseconds>(after - before).count());
-            if (resultJson(output) != step.value("output").toObject() ||
-                stateJson(processor.state()) != step.value("commit").toObject())
-                throw std::runtime_error("Decision/commit mismatch at input " +
-                                         std::to_string(input.sequence));
+            compare("output",step["output"],resultJson(output,legacy));
+            compare("commit",step["commit"],stateJson(processor.state(),legacy));
+            if (!legacy)
+                compare("command",step["command"],commandResult(input,output));
             for (const auto &event : output.transitions)
                 if (event.execution)
                     ++result.executions;
             ++result.steps;
             if (progress && result.steps % 100 == 0)
                 progress(processor.state());
-        }
-        if (stateJson(processor.state()) != archive.terminal.value("final").toObject())
-            throw std::runtime_error("Terminal replay mismatch");
+        },stop);
+        compare("terminal",archive.terminal["final"],stateJson(processor.state(),legacy));
         result.state = processor.state();
         result.passed = true;
-        result.message = "Decision replay matches all outputs and exact committed state";
-    } catch (const std::exception &e) {
-        result.message = e.what();
+        result.message = legacy ? "Schema 3 current-code comparison passed. Historical semantics unverified."
+                                : "Decision replay matches declared policies and checked state";
+    } catch (const Difference &e) {
+        result.message = where + e.message;
+    } catch (...) {
+        result.message = where + "Replay could not process input or recording changed";
+    }
+    if (stop && stop->load()) {
+        result.cancelled = true;
+        result.passed = false;
+        result.message = "Review cancelled";
     }
     result.processing = timings.summary();
     result.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -540,6 +660,7 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
 }
 ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
     ReviewResult result;
+    std::string where;
     auto start = std::chrono::steady_clock::now();
     try {
         std::unique_ptr<PortfolioAccounting> account;
@@ -547,14 +668,12 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
         std::set<ExecutionId> executions;
         std::optional<SessionConfiguration> config;
         std::vector<ExecutionReport> ledger_executions;
-        for (const auto &step : archive.steps) {
-            if (stop && stop->load()) {
-                result.cancelled = true;
-                result.message = "Audit cancelled";
-                return result;
-            }
+        QJsonObject lastCommit;
+        visitSteps(archive, [&](const QJsonObject &step, const Archive &location) {
             auto input = inputFromJson(step.value("input").toObject());
+            where = position(location,input);
             auto commit = step.value("commit").toObject();
+            lastCommit = commit;
             auto paper = commit.value("paper").toObject();
             auto events = step.value("output").toObject().value("events").toArray();
             for (const auto &value : events) {
@@ -575,7 +694,7 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
                     throw std::runtime_error("Order before account start");
                 auto order = orderFromJson(event.value("order").toObject());
                 if (kind == "order") {
-                    if (orders.contains(order.order.id) || order.order.id != orders.size() + 1)
+                    if (orders.size() >= config->maximum_records || orders.contains(order.order.id) || order.order.id != orders.size() + 1)
                         throw std::runtime_error("Duplicate/missing order identity");
                     if (order.order.status == OrderStatus::Accepted) {
                         auto qty = order.order.request.quantity;
@@ -611,6 +730,7 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
                             throw std::runtime_error("Execution identity/quantity/fee mismatch or duplicate");
                         if (input.kind != Input::Kind::Quote || !input.quote ||
                             input.sequence <= old->second.order.submission_dispatch_sequence ||
+                            input.clock_ns >= old->second.expiry_ns ||
                             input.quote->receipt_ns < old->second.submitted_ns ||
                             !freshQuote(*input.quote, input.time, input.clock_ns, config->quote_max_age))
                             throw std::runtime_error("Ineligible recorded execution opportunity");
@@ -645,8 +765,7 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
                         account->updateMark(natural(pos.value("instrument").toObject(), "id"),
                                             Price{integer(pos, "mark")});
                 }
-                if (portfolioJson(account->snapshot()) != recorded)
-                    throw std::runtime_error("Ledger cash/position/cost/fee/PnL mismatch");
+                compare("paper.account",recorded,portfolioJson(account->snapshot()));
                 Money reserved;
                 Quantity shares = 0, pending_buys = 0;
                 std::size_t pending = 0;
@@ -671,9 +790,9 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
             } else if (paper.contains("account"))
                 throw std::runtime_error("Unexpected account without start");
             ++result.steps;
-        }
-        if (!archive.steps.empty() && archive.steps.back().value("commit") != archive.terminal.value("final"))
-            throw std::runtime_error("Terminal ledger mismatch");
+        },stop);
+        if (archive.steps)
+            compare("terminal",archive.terminal["final"],lastCommit);
         if (account) {
             const auto final_paper = archive.terminal.value("final").toObject().value("paper").toObject();
             result.state.paper.account = account->snapshot();
@@ -696,9 +815,18 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
         }
         result.passed = true;
         result.message =
-            "Independent ledger audit reconciles fills, reservations, cash, holdings, cost, fees and PnL";
-    } catch (const std::exception &e) {
-        result.message = e.what();
+            "Ledger audit reconciles fills, reservations, cash, holdings, cost, fees and PnL";
+    } catch (const Difference &e) {
+        result.message = where + e.message;
+    } catch (const std::runtime_error &e) {
+        result.message = where + e.what();
+    } catch (...) {
+        result.message = where + "Ledger validation failed or recording changed";
+    }
+    if (stop && stop->load()) {
+        result.cancelled = true;
+        result.passed = false;
+        result.message = "Audit cancelled";
     }
     result.elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return result;
@@ -708,6 +836,13 @@ QString replayPerformanceMarkdown(const Archive &archive, const ReviewResult &re
     auto optional = [](std::optional<double> n) {
         return n ? QString::number(*n, 'f', 3) : "insufficient samples";
     };
+    static const QRegularExpression hash("^[a-f0-9]{64}\\z");
+    auto build = archive.metadata.value("build_id").toString();
+    if (!hash.match(build).hasMatch())
+        build = "unverified legacy build";
+    auto mode = archive.metadata.value("source_mode").toString();
+    if (mode != "provider_stream" && mode != "synthetic_demo" && mode != "injected_fixture")
+        mode = "unknown";
     return QString("# M3 replay performance\n\nBuild: %1. OS: %2. Architecture: %3. Logical CPUs: "
                    "%4.\n\nSynthetic/provider mode: %5. Steps: %6. Replay elapsed: %7 s. Throughput: %8 "
                    "events/s.\n\n| Core apply metric | Microseconds |\n|---|---:|\n| p50 | %9 |\n| p95 | %10 "
@@ -717,10 +852,10 @@ QString replayPerformanceMarkdown(const Archive &archive, const ReviewResult &re
                    "throughput includes review overhead. No network/GUI/disk-write cost or "
                    "exchange-to-application latency is implied. Allocation counts, CPU utilization and RSS "
                    "are not measured by this replay-only report.\n\nValidation: %16\n")
-        .arg(archive.metadata.value("build_id").toString(), QSysInfo::prettyProductName(),
+        .arg(build, QSysInfo::prettyProductName(),
              QSysInfo::currentCpuArchitecture())
         .arg(QThread::idealThreadCount())
-        .arg(archive.metadata.value("source_mode").toString())
+        .arg(mode)
         .arg(result.steps)
         .arg(result.elapsed_seconds, 0, 'f', 6)
         .arg(result.elapsed_seconds > 0 ? result.steps / result.elapsed_seconds : 0, 0, 'f', 2)
@@ -731,5 +866,59 @@ QString replayPerformanceMarkdown(const Archive &archive, const ReviewResult &re
         .arg(s.retained)
         .arg(s.count)
         .arg(text(result.message));
+}
+}
+
+namespace trading_app_cli::live {
+ReviewResult reviewRecording(const std::string &path, double speed, std::atomic<bool> *stop, bool ledgerFirst) {
+    ReviewResult result;
+    const auto a = recoverArchive(path,stop);
+    const bool legacy = a.metadata["schema"] == 3;
+    QString verdict;
+    switch (a.integrity) {
+    case Integrity::Complete: verdict = "Complete, integrity passed"; break;
+    case Integrity::Prefix: verdict = "Incomplete prefix"; break;
+    case Integrity::KnownLoss: verdict = "Failed, known recording loss"; break;
+    case Integrity::Failed: verdict = "Failed session"; break;
+    case Integrity::Corrupt: verdict = "Corrupt or missing data"; break;
+    case Integrity::Unsupported: verdict = "Unsupported format or semantics"; break;
+    case Integrity::Cancelled: verdict = "Cancelled"; break;
+    }
+    const auto policy = legacy ? (a.metadata["market_data_policy"] == "R3" ?
+        "R3 market policy only" : "undeclared historical policies") :
+        a.metadata["policies"] == policies() ?
+        "normalized-1 / dispatch-1 / strategy R1A / paper-1 / accounting R1B / market R3D" : "unknown";
+    auto report = QString("Session %1 · schema %2 · %3\n\n%4 · sealed segments %5 · verified inputs %6\n\n"
+                          "Transport gaps %7 · discarded batches %8 · market tape completeness unverified.\n\n")
+        .arg(identity(a)).arg(a.metadata["schema"].toInt(-1)).arg(policy,verdict)
+        .arg(a.segments).arg(a.steps).arg(a.gaps).arg(a.discarded_batches);
+    if (!a.complete()) {
+        result.cancelled = a.integrity == Integrity::Cancelled;
+        result.message = (verdict + " · " + text(a.reason)).toStdString();
+        result.steps = a.steps;
+        result.report = (report + QString("Read-only recovery through segment %1 dispatch %2. "
+            "Stopped at segment %3 record %4. The remaining history is unverified. "
+            "Decision replay and ledger audit not run. No authority or resume.")
+            .arg(a.last_segment).arg(a.steps).arg(a.segment).arg(a.record)).toStdString();
+        return result;
+    }
+    ReviewResult replay, ledger;
+    if (ledgerFirst)
+        ledger = ledgerAudit(a,stop);
+    replay = decisionReplay(a,ledgerFirst ? 0 : speed,stop);
+    if (!ledgerFirst)
+        ledger = ledgerAudit(a,stop);
+    result = replay;
+    result.cancelled = replay.cancelled || ledger.cancelled;
+    result.passed = replay.passed && ledger.passed && !result.cancelled;
+    result.authoritative = result.passed && !legacy;
+    result.message = result.cancelled ? "Review cancelled" :
+        !replay.passed ? "Decision divergence · " + replay.message :
+        !ledger.passed ? "Ledger reconciliation failed · " + ledger.message :
+        legacy ? "Current-code comparison passed. Historical verification unavailable." :
+        "Complete recording verified under declared policies";
+    result.report = (report + "Recovery not required.\n\nDecision replay · " + text(replay.message) +
+        "\n\nLedger · " + text(ledger.message) + "\n\n" + replayPerformanceMarkdown(a,replay)).toStdString();
+    return result;
 }
 }

@@ -61,6 +61,7 @@ template <class T> class LiveEventQueue {
     }
     std::uint64_t admitted() const { return admitted_.load(); }
     std::uint64_t rejected() const { return rejected_.load(); }
+    bool closed() const noexcept { return closed_.load(); }
     bool drained() const { return closed_.load() && count_.load() == 0; }
     std::size_t highWater() const { return high_.load(); }
     std::size_t depth() const { return count_.load(); }

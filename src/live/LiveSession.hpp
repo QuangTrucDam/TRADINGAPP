@@ -55,7 +55,7 @@ struct PaperSnapshot {
     Quantity reserved_shares{};
     std::uint64_t bars{}, orders{}, fills{}, rejected{}, expired{};
     std::optional<EventTime> mark_time;
-    std::vector<PaperOrder> recent_orders;
+    std::vector<PaperOrder> recent_orders, pending_orders;
     std::vector<ExecutionReport> recent_executions;
     std::size_t pending{}, warmup_required{}, warmup_completed{};
 };

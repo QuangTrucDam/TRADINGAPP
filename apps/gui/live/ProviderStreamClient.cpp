@@ -7,7 +7,6 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
-#include <QRegularExpression>
 #include <QSslSocket>
 #include <QThread>
 #include <QTimer>
@@ -150,7 +149,6 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                      : "wss://ws.finnhub.io");
         if (!loopback_test_endpoint.empty())
             url = test_url;
-        const auto endpoint_host = url.host().toStdString();
         if (config.provider == Provider::Binance) {
             url.setPath(QStringLiteral("/ws/") + stream_symbol + QStringLiteral("@trade"));
         } else {
@@ -174,7 +172,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             if (recovering || stop)
                 return;
             recovering = true;
-            const auto reason = endpoint_host + ": " + cause;
+            const auto &reason = cause;
             send(Envelope::Kind::Gap, reason);
             loop.quit();
             if (stop)
@@ -188,21 +186,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             reopen = true;
         };
         auto onSocketError = [&](QAbstractSocket::SocketError error) {
-            auto cause = std::string(socketFailure(error)) + " (Qt error " + std::to_string(error) + ")";
-            if (config.provider == Provider::Binance) {
-                QString detail = socket.errorString().simplified().left(300);
-                if (!detail.isEmpty())
-                    cause += ": " + detail.toStdString();
-            } else {
-                static const QRegularExpression http_status(
-                    QStringLiteral(R"(Unhandled http status code:\s*([1-5][0-9]{2})\b)"),
-                    QRegularExpression::CaseInsensitiveOption);
-                const auto match = http_status.match(socket.errorString());
-                if (match.hasMatch())
-                    cause = "Finnhub rejected the WebSocket upgrade (HTTP " +
-                            match.captured(1).toStdString() + ")";
-            }
-            recover(cause);
+            recover(socketFailure(error));
         };
         {
             // Destroy the context before aborting senders, including on stack unwinding.

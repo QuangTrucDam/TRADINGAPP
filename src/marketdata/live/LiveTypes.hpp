@@ -31,7 +31,6 @@ inline std::optional<BarEvent> asWholeShareBar(const Bar& b, const Instrument& i
 struct Configuration {
     Provider provider{Provider::Binance};
     std::string symbol{"BTCUSDT"};
-    std::string entitlement{"Public spot trades / USDT"};
     std::string recording_directory{"recordings"};
     std::string api_key;
     std::size_t queue_capacity{8192};
@@ -90,6 +89,7 @@ struct Snapshot {
     std::chrono::steady_clock::time_point origin{};
     bool equity_feed{};
     EnvelopeCounts envelopes;
+    RecordingProgress recording_progress;
     FailureCause failure{FailureCause::None};
     std::uint32_t secondary_failures{};
     Settlement settlement{Settlement::Pending};
