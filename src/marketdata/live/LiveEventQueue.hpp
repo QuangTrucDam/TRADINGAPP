@@ -1,35 +1,43 @@
 #pragma once
 #include <atomic>
+#include <cstdint>
 #include <blockingconcurrentqueue.h>
 #include <chrono>
 #include <optional>
+#include <functional>
 #include <stdexcept>
 
 namespace trading_app_cli::live {
-// One producer, one consumer per queue. close() is called by its producer after
-// its final push. Count enforces an actual bound (Moodycamel capacity alone does not).
 template <class T> class LiveEventQueue {
   public:
-    explicit LiveEventQueue(std::size_t capacity) : queue_(capacity + 64), capacity_(capacity) {
+    explicit LiveEventQueue(std::size_t capacity, std::function<void(bool)> onReject = {})
+        : queue_(capacity + 64), capacity_(capacity), onReject_(std::move(onReject)) {
         if (!capacity)
             throw std::invalid_argument("queue capacity must be positive");
     }
     bool push(T item) {
         if (closed_.load())
-            return false;
+            return reject(false);
         auto count = count_.load();
         do {
             if (count >= capacity_)
-                return false;
+                return reject(true);
         } while (!count_.compare_exchange_weak(count, count + 1));
         auto high = high_.load();
         while (high < count + 1 && !high_.compare_exchange_weak(high, count + 1)) {
         }
-        if (!queue_.enqueue(std::optional<T>{std::move(item)})) {
+        try {
+            if (queue_.enqueue(std::optional<T>{std::move(item)})) {
+                ++admitted_;
+                return true;
+            }
+        } catch (...) {
             --count_;
-            return false;
+            reject(false);
+            throw;
         }
-        return true;
+        --count_;
+        return reject(false);
     }
     bool pop(T &item, std::chrono::milliseconds timeout = std::chrono::milliseconds(50)) {
         std::optional<T> value;
@@ -43,18 +51,16 @@ template <class T> class LiveEventQueue {
         item = std::move(*value);
         return true;
     }
-    // Out-of-band notification carries no input/order position. Moodycamel supports
-    // this extra notifying producer; all payloads still have one ordered producer.
-    void wake() {
-        if (!closed_ && !wake_pending_.exchange(true)) {
-            if (!queue_.enqueue(std::nullopt))
-                wake_pending_ = false;
-        }
+    void wake() noexcept {
+        if (!closed_ && !wake_pending_.exchange(true) && !notify())
+            wake_pending_ = false;
     }
-    void close() {
+    void close() noexcept {
         if (!closed_.exchange(true))
-            queue_.enqueue(std::nullopt); // wake idle consumer
+            notify();
     }
+    std::uint64_t admitted() const { return admitted_.load(); }
+    std::uint64_t rejected() const { return rejected_.load(); }
     bool drained() const { return closed_.load() && count_.load() == 0; }
     std::size_t highWater() const { return high_.load(); }
     std::size_t depth() const { return count_.load(); }
@@ -62,7 +68,22 @@ template <class T> class LiveEventQueue {
   private:
     moodycamel::BlockingConcurrentQueue<std::optional<T>> queue_;
     std::size_t capacity_;
+    std::function<void(bool)> onReject_;
+    std::atomic<std::uint64_t> admitted_{0}, rejected_{0};
+    bool reject(bool full) {
+        ++rejected_;
+        if (onReject_)
+            onReject_(full);
+        return false;
+    }
+    bool notify() noexcept {
+        try {
+            return queue_.enqueue(std::nullopt);
+        } catch (...) {
+            return false;
+        }
+    }
     std::atomic<std::size_t> count_{0}, high_{0};
     std::atomic<bool> closed_{false}, wake_pending_{false};
 };
-} // namespace trading_app_cli::live
+}

@@ -191,7 +191,7 @@ QJsonObject wrap(QJsonObject body, std::uint64_t index, const QByteArray &previo
 QByteArray digest(const QJsonObject &object) {
     return QCryptographicHash::hash(canonical(object), QCryptographicHash::Sha256).toHex();
 }
-} // namespace
+}
 QJsonObject configurationJson(const SessionConfiguration &c) {
     QJsonArray decisions;
     for (const auto &d : c.strategy.decisions)
@@ -353,7 +353,8 @@ QJsonObject stateJson(const ProcessorState &s) {
         o["rsi"] = *s.rsi;
     return o;
 }
-ArchiveWriter::ArchiveWriter(const std::string &path, QJsonObject metadata) : recorder_(path) {
+ArchiveWriter::ArchiveWriter(const std::string &path, QJsonObject metadata, RecorderOptions options,
+                             FailureState *failure) : recorder_(path, std::move(options), failure) {
     metadata["kind"] = "metadata";
     metadata["schema"] = 3;
     metadata["bar_interval_seconds"] = 60;
@@ -499,7 +500,6 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
         if (stateJson(processor.state()) != archive.terminal.value("final").toObject())
             throw std::runtime_error("Terminal replay mismatch");
         result.state = processor.state();
-        // Total execution count accumulated across all recorded account sessions.
         result.passed = true;
         result.message = "Decision replay matches all outputs and exact committed state";
     } catch (const std::exception &e) {
@@ -610,7 +610,6 @@ ReviewResult ledgerAudit(const Archive &archive, std::atomic<bool> *stop) {
             }
             if (account) {
                 auto recorded = paper.value("account").toObject();
-                // Ledger audit uses recorded marks, independently recomputing financial valuations.
                 for (const auto &v : recorded.value("positions").toArray()) {
                     auto pos = v.toObject();
                     if (pos.contains("mark"))
@@ -704,4 +703,4 @@ QString replayPerformanceMarkdown(const Archive &archive, const ReviewResult &re
         .arg(s.count)
         .arg(text(result.message));
 }
-} // namespace trading_app_cli::live
+}

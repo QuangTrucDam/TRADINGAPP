@@ -64,7 +64,7 @@ QSpinBox *spin(QWidget *p, int low, int high, int value) {
     s->setValue(value);
     return s;
 }
-} // namespace
+}
 struct LiveTradingPage::Ui {
     QComboBox *instrument{}, *indicator{}, *strategy{};
     QLabel *source{}, *trade{}, *quote{}, *reference{}, *indicator_value{}, *connection{}, *diagnostics{},
@@ -291,7 +291,7 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     connect(u.review, &QPushButton::clicked, this, [this] {
         if (!review_)
             review_ = new SessionReviewDialog(gate_, this);
-        if (ui_->snapshot.recording_ok && !controller_->busy())
+        if (ui_->snapshot.replay_eligible && !controller_->busy())
             review_->setRecordingPath(QString::fromStdString(ui_->snapshot.recording));
         review_->show();
         review_->raise();
@@ -406,7 +406,7 @@ void LiveTradingPage::poll() {
         u.gui_observation_age.add(observed - s.published_ns);
     }
     const bool busy = controller_->busy();
-    const bool running = s.paper.state == "Running";
+    const bool running = busy && s.paper.state == "Running";
     const bool pending = controller_->pendingCommand();
     if (claimed_ && ((!demo_ && !running && !pending) || (demo_ && !busy))) {
         gate_->release("live");
@@ -424,7 +424,7 @@ void LiveTradingPage::poll() {
                         u.realtime->isChecked());
     u.stop->setEnabled(busy && (running || pending));
     u.review->setEnabled(!gate_->busy() && !closing_);
-    u.export_recording->setEnabled(!busy && s.recording_ok && !s.recording.empty());
+    u.export_recording->setEnabled(!busy && s.replay_eligible && !s.recording.empty());
     u.performance->setEnabled(!s.session.empty());
     u.connection->setText(QString::fromStdString(s.state));
     if (!s.session.empty())
@@ -473,9 +473,19 @@ void LiveTradingPage::poll() {
             .arg(s.reconnects)
             .arg(s.queue_high)
             .arg(s.performance.recorder_high)
-            .arg(s.recording_ok ? "writing/sealed" : "pending or incomplete")
+            .arg(s.recording_ok ? "sealed" : busy ? "pending" : "incomplete")
             .arg(QString::fromStdString(s.session), QString::fromStdString(s.recording),
                  QString::fromStdString(s.error)));
+    if (!busy && !s.session.empty()) {
+        const auto &events = s.envelopes;
+        u.diagnostics->setText(u.diagnostics->text() +
+            QString("\nEnvelopes admitted %1, rejected %2, processed %3, failed %4, discarded %5"
+                    "\nAccount %6 · replay %7")
+                .arg(events.admitted).arg(events.rejected).arg(events.processed)
+                .arg(events.failed).arg(events.discarded)
+                .arg(s.settlement == Settlement::Settled ? "settled" : "unreconciled")
+                .arg(s.replay_eligible ? "eligible" : "unavailable"));
+    }
     u.diagnostics->setText(u.diagnostics->text() +
                            QString("\nQueue depth %1 · recorder depth %2\nHeartbeat %3")
                                .arg(s.performance.queue_depth)
@@ -532,7 +542,7 @@ void LiveTradingPage::poll() {
 }
 void LiveTradingPage::exportRecording() {
     auto &s = ui_->snapshot;
-    if (controller_->busy() || !s.recording_ok)
+    if (controller_->busy() || !s.replay_eligible)
         return;
     auto path = QFileDialog::getSaveFileName(this, "Export sealed session",
                                              QString::fromStdString(s.session) + ".jsonl", "JSONL (*.jsonl)");
@@ -610,4 +620,4 @@ void LiveTradingPage::exportPerformance() {
     else
         ui_->message->setText("Diagnostics report exported");
 }
-} // namespace trading_app_desktop
+}

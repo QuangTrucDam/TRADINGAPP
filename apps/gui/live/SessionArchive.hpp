@@ -19,7 +19,8 @@ struct Archive {
 };
 class ArchiveWriter {
   public:
-    ArchiveWriter(const std::string &path, QJsonObject metadata);
+    ArchiveWriter(const std::string &path, QJsonObject metadata, RecorderOptions options = {},
+                  FailureState *failure = nullptr);
     void step(const Input &, const ProcessingResult &, const ProcessorState &);
     void finish(const ProcessorState &);
     bool failed() const { return recorder_.failed(); }
@@ -47,4 +48,4 @@ ReviewResult decisionReplay(const Archive &, double speed = 0, std::atomic<bool>
                             const std::function<void(const ProcessorState &)> &progress = {});
 ReviewResult ledgerAudit(const Archive &, std::atomic<bool> *stop = nullptr);
 QString replayPerformanceMarkdown(const Archive &, const ReviewResult &);
-} // namespace trading_app_cli::live
+}

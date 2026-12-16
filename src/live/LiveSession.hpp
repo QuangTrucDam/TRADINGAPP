@@ -5,7 +5,11 @@
 #include <memory>
 #include <optional>
 #include <vector>
+#include <stdexcept>
 namespace trading_app_cli::live {
+struct AccountingFailure : std::logic_error {
+    using std::logic_error::logic_error;
+};
 struct SessionConfiguration {
     Instrument instrument{1, "AAPL"};
     Money initial_cash{10000 * usd_scale};
@@ -90,4 +94,4 @@ class LiveSession {
     Quantity reserved_shares_{};
     std::uint64_t bars_{}, warmup_bars_{}, rejections_{}, expiries_{}, next_execution_{1};
 };
-} // namespace trading_app_cli::live
+}

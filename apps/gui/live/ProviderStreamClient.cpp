@@ -6,16 +6,18 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSslSocket>
+#include <QThread>
 #include <QTimer>
 #include <QUrlQuery>
 #include <QWebSocket>
 #include <algorithm>
+#include <exception>
 #include <stdexcept>
 namespace trading_app_cli::live {
 namespace {
-// Use fixed descriptions because Qt errors can contain a URL with the Finnhub token.
 const char *socketFailure(QAbstractSocket::SocketError error) {
     switch (error) {
     case QAbstractSocket::HostNotFoundError:
@@ -40,27 +42,25 @@ const char *socketFailure(QAbstractSocket::SocketError error) {
 
 void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &queue, std::atomic<bool> &stop,
                        std::atomic<bool> &overflow, std::chrono::steady_clock::time_point origin,
-                       const std::string &loopback_test_endpoint) {
+                       const std::string &loopback_test_endpoint, const ProviderFixture *fixture,
+                       FailureState *failure) {
     QUrl test_url(QString::fromStdString(loopback_test_endpoint));
     if (!loopback_test_endpoint.empty() &&
         (test_url.scheme() != "ws" || test_url.host() != "127.0.0.1" || !test_url.userInfo().isEmpty()))
         throw std::invalid_argument("Test transport override must use loopback ws");
-    QEventLoop loop;
-    QNetworkAccessManager rest;
-    bool rest_requested = false;
-    QWebSocket socket;
-    socket.setMaxAllowedIncomingMessageSize(64 * 1024);
-    socket.setMaxAllowedIncomingFrameSize(64 * 1024);
-    QTimer clock, retry, bidask;
-    std::uint64_t generation = 0;
-    bool bidask_pending = false;
-    retry.setSingleShot(true);
+    const bool local = !loopback_test_endpoint.empty();
+    if ((fixture && !local) ||
+        (local && config.provider == Provider::Finnhub &&
+         (!fixture || fixture->http_port <= 0 || fixture->http_port > 65535 || !config.api_key.empty())))
+        throw std::invalid_argument("Finnhub fixtures require loopback HTTP and empty credentials");
+
+    using Clock = std::chrono::steady_clock;
+    const auto stream_symbol = QString::fromStdString(config.symbol).toLower();
     std::uint64_t sequence = 0;
     int attempts = 0;
-    bool ending = false, waiting_pong = false;
-    std::string endpoint_host;
-    const auto stream_symbol = QString::fromStdString(config.symbol).toLower();
-    auto last_activity = std::chrono::steady_clock::now(), opened = last_activity, last_ping = last_activity;
+    bool rest_requested = false;
+    auto last_ping = Clock::now();
+    QEventLoop loop;
     auto send = [&](Envelope::Kind kind, std::string text = {}) {
         Envelope e{
             ++sequence,
@@ -76,67 +76,58 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             loop.quit();
         }
     };
-    auto open = [&] {
-        if (stop)
-            return;
-        ++generation;
-        opened = last_activity = std::chrono::steady_clock::now();
-        waiting_pong = false;
-        bidask.stop();
-        QUrl url(config.provider == Provider::Binance
-                     ? (attempts % 2 == 0 ? "wss://data-stream.binance.vision:443/ws"
-                                          : "wss://stream.binance.com:443/ws")
-                     : "wss://ws.finnhub.io");
-        if (!loopback_test_endpoint.empty())
-            url = test_url;
-        endpoint_host = url.host().toStdString();
-        if (config.provider == Provider::Binance) {
-            // The URL itself subscribes to trades. Add book ticker after the upgrade.
-            url.setPath(QStringLiteral("/ws/") + stream_symbol + QStringLiteral("@trade"));
-        } else {
-            // Match the successful Finnhub HTTP upgrade target: /?token=<encoded token>.
-            url.setPath(QStringLiteral("/"));
-            const auto token = QUrl::toPercentEncoding(QString::fromStdString(config.api_key));
-            url.setQuery(QStringLiteral("token=") + QString::fromLatin1(token), QUrl::StrictMode);
-        }
-        socket.open(url); // Keep Qt's default certificate verification.
-    };
-    auto recover = [&](const std::string &cause) {
-        if (ending || stop || retry.isActive())
-            return;
-        const auto reason = endpoint_host + ": " + cause;
-        send(Envelope::Kind::Gap, reason);
-        socket.blockSignals(true);
-        socket.abort();
-        socket.blockSignals(false);
-        if (stop)
-            return;
-        if (++attempts > 5) {
-            send(Envelope::Kind::Rejected, "Reconnect attempts exhausted. Last failure: " + reason);
+    if (!stop && !local && !QSslSocket::supportsSsl()) {
+        send(Envelope::Kind::Rejected, "Qt has no usable TLS backend for secure WebSocket connections");
+        queue.close();
+        return;
+    }
+
+    while (!stop) {
+        // An attempt owns its senders. Even queued work cannot cross into the next attempt.
+        QNetworkAccessManager rest;
+        QWebSocket socket;
+        socket.setMaxAllowedIncomingMessageSize(64 * 1024);
+        socket.setMaxAllowedIncomingFrameSize(64 * 1024);
+        QTimer clock, retry, bidask;
+        retry.setSingleShot(true);
+        QPointer<QNetworkReply> reference, quote;
+        const auto opened = Clock::now();
+        bool waiting_pong = false, recovering = false, reopen = false;
+        std::exception_ptr error;
+        auto fail = [&](FailureCause cause) noexcept {
+            if (!error)
+                error = std::current_exception();
+            if (failure)
+                failure->report(cause);
             stop = true;
             loop.quit();
-            return;
-        }
-        retry.start(std::min(16000, 1000 * (1 << (attempts - 1))));
-    };
-    QObject::connect(&retry, &QTimer::timeout, &loop, open);
-    QObject::connect(&socket, &QWebSocket::connected, &loop, [&] {
-        last_activity = std::chrono::steady_clock::now();
-        QJsonObject request;
-        if (config.provider == Provider::Binance) {
-            request = {
-                {"method", "SUBSCRIBE"},
-                {"params", QJsonArray{stream_symbol + QStringLiteral("@bookTicker")}},
-                {"id", 1}};
-        } else
-            request = {{"type", "subscribe"}, {"symbol", QString::fromStdString(config.symbol)}};
-        socket.sendTextMessage(QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact)));
-        send(Envelope::Kind::Connected, "transport connected; awaiting subscription evidence");
-        if (config.provider == Provider::Finnhub && config.bidask_enabled)
-            bidask.start(config.bidask_poll_ms);
-        if (config.provider == Provider::Finnhub && !rest_requested) {
-            rest_requested = true;
-            QUrl url("https://finnhub.io/api/v1/quote");
+        };
+        auto dispatch = [&](auto &&operation) noexcept {
+            if (stop) {
+                loop.quit();
+                return;
+            }
+            if (recovering)
+                return;
+            try {
+                operation();
+            } catch (const std::bad_alloc &) {
+                fail(FailureCause::Resource);
+            } catch (...) {
+                fail(FailureCause::Transport);
+            }
+        };
+        auto guarded = [&dispatch](auto operation) {
+            return [&dispatch, operation]() noexcept { dispatch(operation); };
+        };
+        auto request = [&](const QString &path) {
+            QUrl url("https://finnhub.io");
+            if (local) {
+                url.setScheme("http");
+                url.setHost("127.0.0.1");
+                url.setPort(fixture->http_port);
+            }
+            url.setPath(path);
             QUrlQuery query;
             query.addQueryItem("symbol", QString::fromStdString(config.symbol));
             url.setQuery(query);
@@ -146,146 +137,210 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
             req.setRawHeader("X-Finnhub-Token", QByteArray::fromStdString(config.api_key));
             auto *reply = rest.get(req);
             reply->setReadBufferSize(65536);
-            const auto request_generation = generation;
-            QObject::connect(reply, &QNetworkReply::finished, &loop, [&, reply, request_generation] {
-                if (request_generation != generation || socket.state() != QAbstractSocket::ConnectedState) {
-                    reply->deleteLater();
-                    return;
-                }
-                // REST is a reference last price, never a bid/ask or trade-volume input.
-                auto doc = QJsonDocument::fromJson(reply->read(65536));
-                if (reply->error() == QNetworkReply::NoError && doc.isObject()) {
-                    auto o = doc.object();
-                    QJsonObject safe{{"c", o.value("c")}, {"t", o.value("t")}};
-                    send(Envelope::Kind::Reference,
-                         QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString());
-                } else
-                    send(Envelope::Kind::Reference, "{}");
-                reply->deleteLater();
-            });
+            return reply;
+        };
+        QUrl url(config.provider == Provider::Binance
+                     ? (attempts % 2 == 0 ? "wss://data-stream.binance.vision:443/ws"
+                                          : "wss://stream.binance.com:443/ws")
+                     : "wss://ws.finnhub.io");
+        if (!loopback_test_endpoint.empty())
+            url = test_url;
+        const auto endpoint_host = url.host().toStdString();
+        if (config.provider == Provider::Binance) {
+            url.setPath(QStringLiteral("/ws/") + stream_symbol + QStringLiteral("@trade"));
+        } else {
+            url.setPath(QStringLiteral("/"));
+            const auto token = QUrl::toPercentEncoding(QString::fromStdString(config.api_key));
+            url.setQuery(QStringLiteral("token=") + QString::fromLatin1(token), QUrl::StrictMode);
         }
-    });
-    QObject::connect(&bidask, &QTimer::timeout, &loop, [&] {
-        if (stop || bidask_pending || socket.state() != QAbstractSocket::ConnectedState)
-            return;
-        QUrl url("https://finnhub.io/api/v1/stock/bidask");
-        QUrlQuery query;
-        query.addQueryItem("symbol", QString::fromStdString(config.symbol));
-        url.setQuery(query);
-        QNetworkRequest req(url);
-        req.setTransferTimeout(10000);
-        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
-        req.setRawHeader("X-Finnhub-Token", QByteArray::fromStdString(config.api_key));
-        bidask_pending = true;
-        auto *reply = rest.get(req);
-        reply->setReadBufferSize(65536);
-        const auto request_generation = generation;
-        QObject::connect(reply, &QNetworkReply::finished, &loop, [&, reply, request_generation] {
-            bidask_pending = false;
-            if (request_generation != generation || socket.state() != QAbstractSocket::ConnectedState) {
-                reply->deleteLater();
+        auto cancel = [&] {
+            bidask.stop();
+            for (auto *pending : {&reference, &quote}) {
+                if (*pending) {
+                    auto *reply = pending->data();
+                    pending->clear();
+                    if (reply->isRunning())
+                        reply->abort();
+                    reply->deleteLater();
+                }
+            }
+        };
+        auto recover = [&](const std::string &cause) {
+            if (recovering || stop)
+                return;
+            recovering = true;
+            const auto reason = endpoint_host + ": " + cause;
+            send(Envelope::Kind::Gap, reason);
+            loop.quit();
+            if (stop)
+                return;
+            if (++attempts > 5) {
+                send(Envelope::Kind::Rejected, "Reconnect attempts exhausted. Last failure: " + reason);
+                stop = true;
+                loop.quit();
                 return;
             }
-            auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            auto doc = QJsonDocument::fromJson(reply->read(65536));
-            if (reply->error() == QNetworkReply::NoError && status == 200 && doc.isObject()) {
-                const auto o = doc.object();
-                QJsonObject safe{{"type", "bidask"},
-                                 {"s", QString::fromStdString(config.symbol)},
-                                 {"b", o.value("b")},
-                                 {"a", o.value("a")},
-                                 {"t", o.value("t")}};
-                send(Envelope::Kind::Raw, QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString());
+            reopen = true;
+        };
+        auto onSocketError = [&](QAbstractSocket::SocketError error) {
+            auto cause = std::string(socketFailure(error)) + " (Qt error " + std::to_string(error) + ")";
+            if (config.provider == Provider::Binance) {
+                QString detail = socket.errorString().simplified().left(300);
+                if (!detail.isEmpty())
+                    cause += ": " + detail.toStdString();
             } else {
-                send(Envelope::Kind::Raw, "{\"type\":\"quote_unavailable\"}");
-                if (status == 401 || status == 403)
-                    bidask.stop();
-                else if (status == 429)
-                    bidask.setInterval(60000);
+                static const QRegularExpression http_status(
+                    QStringLiteral(R"(Unhandled http status code:\s*([1-5][0-9]{2})\b)"),
+                    QRegularExpression::CaseInsensitiveOption);
+                const auto match = http_status.match(socket.errorString());
+                if (match.hasMatch())
+                    cause = "Finnhub rejected the WebSocket upgrade (HTTP " +
+                            match.captured(1).toStdString() + ")";
             }
-            reply->deleteLater();
-        });
-    });
-    QObject::connect(&socket, &QWebSocket::textMessageReceived, &loop, [&](const QString &message) {
-        last_activity = std::chrono::steady_clock::now();
-        send(Envelope::Kind::Raw, message.toStdString());
-    });
-    QObject::connect(&socket, &QWebSocket::pong, &loop, [&](quint64, const QByteArray &) {
-        waiting_pong = false;
-        last_activity = std::chrono::steady_clock::now();
-        send(Envelope::Kind::Heartbeat);
-    });
-    QObject::connect(&socket, &QWebSocket::disconnected, &loop, [&] {
-        // Let the socket error signal supply its details before handling a plain close.
-        QTimer::singleShot(0, &loop, [&, disconnected_generation = generation] {
-            if (disconnected_generation == generation)
-                recover("WebSocket disconnected");
-        });
-    });
-    auto onSocketError = [&](QAbstractSocket::SocketError error) {
-        auto cause = std::string(socketFailure(error)) + " (Qt error " + std::to_string(error) + ")";
-        // The public Binance endpoint has no credentials. Finnhub URLs carry a token.
-        if (config.provider == Provider::Binance) {
-            QString detail = socket.errorString().simplified().left(300);
-            if (!detail.isEmpty())
-                cause += ": " + detail.toStdString();
-        } else {
-            // Qt can assign ConnectionRefusedError to an HTTP upgrade rejection.
-            // Extract only the numeric status, never the authenticated URL or response text.
-            static const QRegularExpression http_status(
-                QStringLiteral(R"(Unhandled http status code:\s*([1-5][0-9]{2})\b)"),
-                QRegularExpression::CaseInsensitiveOption);
-            const auto match = http_status.match(socket.errorString());
-            if (match.hasMatch())
-                cause = "Finnhub rejected the WebSocket upgrade (HTTP " + match.captured(1).toStdString() + ")";
-        }
-        recover(cause);
-    };
+            recover(cause);
+        };
+        {
+            // Destroy the context before aborting senders, including on stack unwinding.
+            QObject callbacks;
+            Q_ASSERT(callbacks.thread() == QThread::currentThread() && socket.thread() == callbacks.thread());
+            QObject::connect(&socket, &QWebSocket::connected, &callbacks, guarded([&] {
+                QJsonObject subscription;
+                if (config.provider == Provider::Binance) {
+                    subscription = {{"method", "SUBSCRIBE"},
+                                    {"params", QJsonArray{stream_symbol + QStringLiteral("@bookTicker")}},
+                                    {"id", 1}};
+                } else
+                    subscription = {{"type", "subscribe"}, {"symbol", QString::fromStdString(config.symbol)}};
+                socket.sendTextMessage(
+                    QString::fromUtf8(QJsonDocument(subscription).toJson(QJsonDocument::Compact)));
+                if (fixture && fixture->subscribed)
+                    fixture->subscribed();
+                if (stop || recovering)
+                    return;
+                send(Envelope::Kind::Connected, "transport connected; awaiting subscription evidence");
+                if (stop)
+                    return;
+                if (config.provider == Provider::Finnhub && config.bidask_enabled)
+                    bidask.start(config.bidask_poll_ms);
+                if (config.provider == Provider::Finnhub && !rest_requested) {
+                    rest_requested = true;
+                    reference = request("/api/v1/quote");
+                    QObject::connect(
+                        reference, &QNetworkReply::finished, &callbacks, guarded([&] {
+                            auto *reply = reference.data();
+                            reference.clear();
+                            reply->deleteLater();
+                            if (socket.state() != QAbstractSocket::ConnectedState)
+                                return;
+                            auto doc = QJsonDocument::fromJson(reply->read(65536));
+                            if (reply->error() == QNetworkReply::NoError && doc.isObject()) {
+                                auto o = doc.object();
+                                QJsonObject safe{{"c", o.value("c")}, {"t", o.value("t")}};
+                                send(Envelope::Kind::Reference,
+                                     QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString());
+                            } else
+                                send(Envelope::Kind::Reference, "{}");
+                        }));
+                }
+            }));
+            QObject::connect(&bidask, &QTimer::timeout, &callbacks, guarded([&] {
+                if (quote || socket.state() != QAbstractSocket::ConnectedState)
+                    return;
+                quote = request("/api/v1/stock/bidask");
+                QObject::connect(
+                    quote, &QNetworkReply::finished, &callbacks, guarded([&] {
+                        auto *reply = quote.data();
+                        quote.clear();
+                        reply->deleteLater();
+                        if (socket.state() != QAbstractSocket::ConnectedState)
+                            return;
+                        auto status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                        auto doc = QJsonDocument::fromJson(reply->read(65536));
+                        if (reply->error() == QNetworkReply::NoError && status == 200 && doc.isObject()) {
+                            const auto o = doc.object();
+                            QJsonObject safe{{"type", "bidask"},
+                                             {"s", QString::fromStdString(config.symbol)},
+                                             {"b", o.value("b")},
+                                             {"a", o.value("a")},
+                                             {"t", o.value("t")}};
+                            send(Envelope::Kind::Raw,
+                                 QJsonDocument(safe).toJson(QJsonDocument::Compact).toStdString());
+                        } else {
+                            send(Envelope::Kind::Raw, "{\"type\":\"quote_unavailable\"}");
+                            if (status == 401 || status == 403)
+                                bidask.stop();
+                            else if (status == 429)
+                                bidask.setInterval(60000);
+                        }
+                    }));
+            }));
+            QObject::connect(&socket, &QWebSocket::textMessageReceived, &callbacks,
+                             [&](const QString &message) noexcept {
+                                 dispatch([&] { send(Envelope::Kind::Raw, message.toStdString()); });
+                             });
+            QObject::connect(&socket, &QWebSocket::pong, &callbacks, guarded([&] {
+                waiting_pong = false;
+                send(Envelope::Kind::Heartbeat);
+            }));
+            QObject::connect(&socket, &QWebSocket::disconnected, &callbacks, guarded([&] {
+                QTimer::singleShot(0, &callbacks, guarded([&] { recover("WebSocket disconnected"); }));
+            }));
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    QObject::connect(&socket, &QWebSocket::errorOccurred, &loop, onSocketError);
+            QObject::connect(
+                &socket, &QWebSocket::errorOccurred, &callbacks,
 #else
-    QObject::connect(&socket, qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), &loop,
-                     onSocketError);
+            QObject::connect(
+                &socket, qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), &callbacks,
 #endif
-    QObject::connect(&clock, &QTimer::timeout, &loop, [&] {
-        if (stop) {
-            loop.quit();
-            return;
+                [&](QAbstractSocket::SocketError code) noexcept { dispatch([&] { onSocketError(code); }); });
+            QObject::connect(&clock, &QTimer::timeout, &callbacks, guarded([&] {
+                auto now = std::chrono::steady_clock::now();
+                if (socket.state() != QAbstractSocket::ConnectedState &&
+                    now - opened > std::chrono::seconds(15)) {
+                    recover("WebSocket connection timed out");
+                    return;
+                }
+                if (waiting_pong && now - last_ping > std::chrono::seconds(30)) {
+                    recover("heartbeat timed out");
+                    return;
+                }
+                if (socket.state() == QAbstractSocket::ConnectedState && !waiting_pong &&
+                    now - last_ping > std::chrono::seconds(10)) {
+                    waiting_pong = true;
+                    last_ping = now;
+                    socket.ping("health");
+                }
+                if (!recovering && !stop)
+                    send(Envelope::Kind::Timer);
+            }));
+            clock.start(100);
+            if (!stop)
+                socket.open(url);
+            if (!stop)
+                loop.exec();
         }
-        auto now = std::chrono::steady_clock::now();
-        if (socket.state() != QAbstractSocket::ConnectedState && !retry.isActive() &&
-            now - opened > std::chrono::seconds(15)) {
-            recover("WebSocket connection timed out");
-            return;
-        }
-        if (waiting_pong && now - last_ping > std::chrono::seconds(30)) {
-            recover("heartbeat timed out");
-            return;
-        }
-        if (socket.state() == QAbstractSocket::ConnectedState && !waiting_pong &&
-            now - last_ping > std::chrono::seconds(10)) {
-            waiting_pong = true;
-            last_ping = now;
-            socket.ping("health");
-        }
-        // Time decisions share the same FIFO order as data, not the GUI clock.
-        if (!retry.isActive())
-            send(Envelope::Kind::Timer);
-    });
-    if (loopback_test_endpoint.empty() && !QSslSocket::supportsSsl()) {
-        send(Envelope::Kind::Rejected, "Qt has no usable TLS backend for secure WebSocket connections");
-        queue.close();
-        return;
+        clock.stop();
+        cancel();
+        socket.abort();
+        if (error)
+            std::rethrow_exception(error);
+        if (!reopen || stop)
+            break;
+
+        // Only cancellation and backoff remain live. Never abort from inside a socket signal.
+        QObject delay;
+        QObject::connect(&retry, &QTimer::timeout, &delay, [&loop] { loop.quit(); });
+        QObject::connect(&clock, &QTimer::timeout, &delay, [&stop, &loop] {
+            if (stop)
+                loop.quit();
+        });
+        retry.start(std::min(16000, 1000 * (1 << (attempts - 1))));
+        clock.start(100);
+        if (!stop)
+            loop.exec();
+        retry.stop();
+        clock.stop();
     }
-    clock.start(100);
-    open();
-    loop.exec();
-    ending = true;
-    retry.stop();
-    clock.stop();
-    bidask.stop();
-    socket.abort();
-    // The producer closes only after its final event; queued observations drain.
     if (!overflow)
         send(Envelope::Kind::End, "user disconnect or transport failure");
     queue.close();

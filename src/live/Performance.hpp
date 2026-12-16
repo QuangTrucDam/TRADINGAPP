@@ -54,4 +54,4 @@ struct PerformanceSnapshot {
     std::uint64_t queue_high{}, recorder_high{}, queue_depth{}, recorder_depth{}, input_overflows{},
         recorder_overflows{};
 };
-} // namespace trading_app_cli::live
+}

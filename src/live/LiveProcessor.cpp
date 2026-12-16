@@ -3,6 +3,14 @@
 #include <stdexcept>
 namespace trading_app_cli::live {
 LiveProcessor::LiveProcessor(std::string symbol) : symbol_(std::move(symbol)) {}
+void LiveProcessor::abortSession() {
+    state_.failed = true;
+    state_.connected = state_.subscribed = false;
+    if (session_) {
+        session_->stop("processing failure", true);
+        state_.paper = session_->snapshot();
+    }
+}
 void LiveProcessor::invalidate(EventTime now) {
     builder_.invalidate(now);
     state_.bars.clear();
@@ -176,7 +184,6 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
             session_->setHealth(true, in.time, in.clock_ns, in.sequence);
             if (state_.last)
                 session_->onTrade(state_.last->price, state_.last->time);
-            // Cached quote establishes protection only; it cannot fill anything.
             session_->onQuote(*state_.quote, in.time, in.clock_ns, in.sequence);
         } catch (const std::invalid_argument &e) {
             out.transitions.push_back({"start_rejected", e.what(), {}, {}});
@@ -217,4 +224,4 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         state_.forming.reset();
     return out;
 }
-} // namespace trading_app_cli::live
+}

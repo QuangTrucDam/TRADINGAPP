@@ -51,11 +51,10 @@ struct ProcessorState {
     std::optional<double> sma, ema, rsi;
     PaperSnapshot paper;
 };
-// The same deterministic object is used for live processing, decision replay,
-// synthetic fixtures, fault injection and measured replay. No Qt or wall clock.
 class LiveProcessor {
   public:
     explicit LiveProcessor(std::string symbol);
+    void abortSession();
     ProcessingResult apply(const Input &);
     const ProcessorState &state() const { return state_; }
 
@@ -71,4 +70,4 @@ class LiveProcessor {
     std::deque<std::uint64_t> id_order_;
     bool seen_connection_{};
 };
-} // namespace trading_app_cli::live
+}

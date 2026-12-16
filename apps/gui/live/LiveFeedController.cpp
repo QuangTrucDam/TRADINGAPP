@@ -81,7 +81,6 @@ Snapshot LiveFeedController::pollImpl(const std::function<void()> &afterCopy) {
         if (afterCopy)
             afterCopy();
         if (pipeline_->finished()) {
-            // The first copy may precede the terminal publication.
             last_ = pipeline_->snapshot();
             pipeline_.reset();
             pending_command_ = 0;
@@ -91,4 +90,4 @@ Snapshot LiveFeedController::pollImpl(const std::function<void()> &afterCopy) {
     }
     return last_;
 }
-} // namespace trading_app_desktop
+}

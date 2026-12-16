@@ -15,12 +15,16 @@ std::int64_t elapsed(std::chrono::steady_clock::time_point origin) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin)
         .count();
 }
-} // namespace
+}
 LivePipeline::LivePipeline(Configuration c, StreamRunner stream)
     : LivePipeline(std::move(c), std::move(stream), {}) {}
-LivePipeline::LivePipeline(Configuration c, StreamRunner stream, DispatchHook hook)
+LivePipeline::LivePipeline(Configuration c, StreamRunner stream, DispatchHook hook, Hooks hooks)
     : config_(std::move(c)), stream_(std::move(stream)), beforeDispatch_(std::move(hook)),
-      input_(config_.queue_capacity),
+      hooks_(std::move(hooks)), input_(config_.queue_capacity, [this](bool full) noexcept {
+          failure_.report(full ? FailureCause::InputOverflow : FailureCause::Resource);
+          if (full)
+              overflow_ = true;
+      }),
       session_(QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()),
       origin_(std::chrono::steady_clock::now()) {
     if (config_.provider == Provider::Binance && config_.symbol != "BTCUSDT")
@@ -32,12 +36,20 @@ LivePipeline::LivePipeline(Configuration c, StreamRunner stream, DispatchHook ho
         throw std::invalid_argument("Unsupported subscription symbol");
     if (config_.bidask_poll_ms < 2000 || config_.bidask_poll_ms > 60000)
         throw std::invalid_argument("Bid/ask polling interval outside 2000..60000 ms");
+    work_.outcomes.reserve(capacity + 1);
+    fallback_.session = session_;
+    fallback_.state = "Failed";
+    fallback_.error = "Terminal state unavailable";
+    fallback_.settlement = Settlement::Unreconciled;
     processor_ = std::thread(&LivePipeline::process, this);
     try {
+        checkpoint(Stage::NetworkStart);
         network_ = std::thread(&LivePipeline::network, this);
     } catch (...) {
-        stop_ = true;
+        failure_.report(FailureCause::Internal);
         input_.close();
+        network_done_ = true;
+        network_done_.notify_all();
         processor_.join();
         throw;
     }
@@ -64,7 +76,7 @@ void LivePipeline::closeAdmission() {
 }
 void LivePipeline::requestStop() {
     closeAdmission();
-    stop_ = true;
+    failure_.stop = true;
 }
 void LivePipeline::acknowledge(std::uint64_t through) {
     std::lock_guard lock(mutex_);
@@ -73,12 +85,12 @@ void LivePipeline::acknowledge(std::uint64_t through) {
 }
 std::uint64_t LivePipeline::command(Input i) {
     std::lock_guard lock(admission_);
-    if (closed_ || stop_)
+    if (closed_ || failure_.stop || failure_.failed() || overflow_)
         throw std::logic_error("Feed is disconnected/stopping");
     const bool stop = i.kind == Input::Kind::Stop;
     const auto outstanding = next_command_ - consumed_.load();
     if (outstanding >= capacity + 1 && stop)
-        return next_command_; // only Stop could have occupied the reserved slot
+        return next_command_;
     if ((!stop && outstanding >= capacity) || next_command_ == UINT64_MAX)
         throw std::runtime_error("GUI command capacity exhausted");
     i.command_id = next_command_ + 1;
@@ -111,15 +123,24 @@ std::uint64_t LivePipeline::stopPaper() {
     return command(std::move(i));
 }
 
-void LivePipeline::network() {
+LivePipeline::ProducerExit::~ProducerExit() noexcept {
+    if (owner.overflow_ && !owner.failure_.failed())
+        owner.failure_.report(FailureCause::InputOverflow);
+    owner.input_.close();
+    owner.network_done_ = true;
+    owner.network_done_.notify_all();
+}
+
+void LivePipeline::network() noexcept {
+    ProducerExit completion{*this};
     try {
         if (stream_)
-            stream_(config_, input_, stop_, overflow_, origin_);
+            stream_(config_, input_, failure_.stop, overflow_, origin_);
         else if (config_.synthetic) {
             auto inputs = syntheticSession(60);
             std::uint64_t seq = 0;
             for (const auto &i : inputs) {
-                if (stop_)
+                if (failure_.stop)
                     break;
                 auto bytes = QJsonDocument(inputJson(i)).toJson(QJsonDocument::Compact).toStdString();
                 Envelope e{
@@ -127,23 +148,80 @@ void LivePipeline::network() {
                     elapsed(origin_)};
                 if (!input_.push(std::move(e))) {
                     overflow_ = true;
-                    stop_ = true;
+                    failure_.stop = true;
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             input_.close();
         } else
-            runProviderStream(config_, input_, stop_, overflow_, origin_);
+            runProviderStream(config_, input_, failure_.stop, overflow_, origin_, {}, nullptr, &failure_);
+    } catch (const std::bad_alloc &) {
+        failure_.report(FailureCause::Resource);
     } catch (...) {
-        overflow_ = true;
-        stop_ = true;
-        input_.close();
+        failure_.report(FailureCause::Transport);
     }
-    network_done_ = true;
 }
-void LivePipeline::process() {
-    Snapshot s;
+
+void LivePipeline::waitProducer() {
+    closeAdmission();
+    failure_.stop = true;
+    network_done_.wait(false);
+}
+
+void LivePipeline::complete(Snapshot &s) {
+    waitProducer();
+    auto &counts = s.envelopes;
+    counts.admitted = input_.admitted();
+    counts.rejected = input_.rejected();
+    counts.offered = counts.admitted + counts.rejected;
+    counts.discarded = counts.admitted - counts.processed - counts.failed;
+    s.performance.queue_depth = input_.depth();
+    s.queue_high = s.performance.queue_high = input_.highWater();
+    s.performance.input_overflows = overflow_ ? counts.rejected : 0;
+    s.failure = failure_.first.load();
+    s.secondary_failures = failure_.secondary.load();
+    s.replay_eligible = s.recording_ok && !failure_.failed();
+    auto &receipts = work_.outcomes;
+    const auto consumed = consumed_.load();
+    std::erase_if(receipts, [consumed](const auto &o) { return o.id <= consumed; });
+    while (work_.command_ack < next_command_) {
+        const auto id = ++work_.command_ack;
+        receipts.push_back({id, id == command_in_flight_ ? CommandStatus::Failed : CommandStatus::Cancelled});
+    }
+    if (&s != &work_) {
+        s.outcomes.swap(receipts);
+        s.command_ack = work_.command_ack;
+    }
+    std::lock_guard lock(mutex_);
+    if (&s == &fallback_)
+        s.paper = std::move(snapshot_.paper);
+    s.version = snapshot_.version + 1;
+    snapshot_ = std::move(s);
+}
+
+void LivePipeline::process() noexcept {
+    try {
+        runProcessor();
+        complete(work_);
+    } catch (...) {
+        try {
+            throw;
+        } catch (const std::bad_alloc &) {
+            failure_.report(FailureCause::Resource);
+        } catch (...) {
+            failure_.report(FailureCause::Internal);
+        }
+        fallback_.envelopes = work_.envelopes;
+        fallback_.recording_ok = work_.recording_ok;
+        complete(fallback_);
+    }
+    processing_done_ = true;
+}
+
+void LivePipeline::runProcessor() {
+    checkpoint(Stage::Initialize);
+    auto &s = work_;
     s.session = session_;
     s.symbol = config_.symbol;
     s.unit = config_.provider == Provider::Binance ? "USDT / BTC" : "USD / shares";
@@ -153,9 +231,16 @@ void LivePipeline::process() {
     s.recording = (std::filesystem::path(config_.recording_directory) / (session_ + ".jsonl")).string();
     LiveProcessor processor(config_.symbol);
     TimingSeries queue_wait, core, receipt_commit, decision_submit;
-    bool ended = false, recording_complete = false;
-    std::uint64_t in_flight = 0;
-    s.outcomes.reserve(capacity + 1);
+    bool ended = false;
+    auto &in_flight = command_in_flight_;
+    auto stage = FailureCause::Recording;
+    struct Interrupted {};
+    auto check = [&] {
+        if (overflow_ && !failure_.failed())
+            failure_.report(FailureCause::InputOverflow);
+        if (failure_.failed())
+            throw Interrupted{};
+    };
     auto prune = [&] {
         const auto released = consumed_.load();
         std::erase_if(s.outcomes, [released](const auto &o) { return o.id <= released; });
@@ -165,7 +250,8 @@ void LivePipeline::process() {
         s.outcomes.push_back({id, status});
         s.command_ack = id;
     };
-    auto update = [&] {
+    auto update = [&](bool terminal = false) {
+        stage = FailureCause::Publication;
         prune();
         const auto &p = processor.state();
         s.state = p.feed_state;
@@ -198,18 +284,21 @@ void LivePipeline::process() {
         s.performance.decision_to_submit = decision_submit.summary();
         s.performance.queue_high = input_.highWater();
         s.performance.queue_depth = input_.depth();
-        s.performance.input_overflows = overflow_ ? 1 : 0;
+        s.performance.input_overflows = overflow_ ? input_.rejected() : 0;
         s.performance.duration_seconds = elapsed(origin_) / 1e9;
         s.performance.events_per_second =
             s.performance.duration_seconds > 0 ? p.processed / s.performance.duration_seconds : 0;
         s.published_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                              std::chrono::steady_clock::now().time_since_epoch())
                              .count();
-        publish(s);
+        if (!terminal)
+            publish(s);
+        stage = FailureCause::Processing;
     };
+    std::optional<ArchiveWriter> writer;
     try {
-        ArchiveWriter archive(s.recording,
-                              {{"session", QString::fromStdString(session_)},
+        auto &archive = writer.emplace(s.recording, QJsonObject{
+                               {"session", QString::fromStdString(session_)},
                                {"symbol", QString::fromStdString(config_.symbol)},
                                {"provider", config_.provider == Provider::Binance ? "binance" : "finnhub"},
                                {"entitlement", QString::fromStdString(config_.entitlement)},
@@ -217,8 +306,11 @@ void LivePipeline::process() {
                                                : stream_         ? "injected_fixture"
                                                                  : "provider_stream"},
                                {"input_queue_capacity", QString::number(config_.queue_capacity)},
-                               {"bidask_poll_ms", config_.bidask_poll_ms}});
+                               {"bidask_poll_ms", config_.bidask_poll_ms}}, hooks_.recorder, &failure_);
+        stage = FailureCause::Processing;
         auto apply = [&](Input i) {
+            check();
+            stage = FailureCause::Processing;
             const auto &prior = processor.state();
             i.sequence = prior.processed + 1;
             i.clock_ns = std::max(i.clock_ns, prior.clock_ns);
@@ -227,6 +319,11 @@ void LivePipeline::process() {
                 closeAdmission();
             if (beforeDispatch_)
                 beforeDispatch_(i, prior);
+            check();
+            if (i.kind == Input::Kind::Failure) {
+                failure_.report(FailureCause::Transport);
+                i.reason = description(FailureCause::Transport);
+            }
             const auto before = std::chrono::steady_clock::now();
             const auto result = processor.apply(i);
             if (in_flight) {
@@ -235,6 +332,7 @@ void LivePipeline::process() {
                 settle(in_flight, rejected ? CommandStatus::Rejected : CommandStatus::Applied);
                 in_flight = 0;
             }
+            checkpoint(Stage::AfterApply, &processor.state());
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - before)
                                 .count();
@@ -243,7 +341,10 @@ void LivePipeline::process() {
                 if (t.decision_to_submit_ns)
                     decision_submit.add(*t.decision_to_submit_ns);
             try {
+                stage = FailureCause::Recording;
+                checkpoint(Stage::Record, &processor.state());
                 archive.step(i, result, processor.state());
+                stage = FailureCause::Normalization;
             } catch (...) {
                 s.performance.recorder_overflows = archive.overflows();
                 throw;
@@ -261,6 +362,7 @@ void LivePipeline::process() {
         Envelope e;
         Input cmd;
         while (!ended && !processor.state().failed && !input_.drained()) {
+            check();
             const auto prior_ack = s.command_ack;
             while (commands_.pop(cmd, std::chrono::milliseconds(0))) {
                 in_flight = cmd.command_id;
@@ -274,24 +376,17 @@ void LivePipeline::process() {
                 cmd.receipt_ns = cmd.clock_ns;
                 apply(cmd);
             }
-            // An idle feed may supply no further envelopes to trigger publication.
             if (prior_ack != s.command_ack)
                 update();
             s.performance.recorder_depth = archive.depth();
             s.performance.recorder_high = archive.highWater();
             s.performance.recorder_overflows = archive.overflows();
-            if (archive.failed())
-                throw std::runtime_error("Audit recording failed; paper processing stopped");
-            if (overflow_) {
-                auto i = normalized(Input::Kind::Failure,
-                                    Envelope{0, elapsed(origin_), utcNow(), Envelope::Kind::Rejected, {}});
-                i.reason = "input queue overflow or transport exception";
-                apply(i);
-                stop_ = true;
-                break;
-            }
+            check();
             if (!input_.pop(e))
                 continue;
+            ++s.envelopes.failed;
+            check();
+            stage = FailureCause::Normalization;
             auto before = elapsed(origin_);
             if (e.enqueued_ns > 0)
                 queue_wait.add(before - e.enqueued_ns);
@@ -333,8 +428,6 @@ void LivePipeline::process() {
                     auto i = normalized(Input::Kind::Failure, e);
                     i.reason = "provider rejected subscription";
                     apply(i);
-                    stop_ = true;
-                    break;
                 }
             } else if (e.kind == Envelope::Kind::Reference) {
                 auto o = QJsonDocument::fromJson(QByteArray::fromStdString(e.text)).object();
@@ -373,31 +466,25 @@ void LivePipeline::process() {
                 auto i = normalized(kind, e);
                 i.reason = e.text;
                 apply(i);
-                if (kind == Input::Kind::Failure) {
-                    stop_ = true;
-                    break;
-                }
             }
+            --s.envelopes.failed;
+            ++s.envelopes.processed;
+            stage = FailureCause::Processing;
             if (e.enqueued_ns > 0)
                 receipt_commit.add(elapsed(origin_) - e.enqueued_ns);
             if (std::chrono::steady_clock::now() - last_publish > std::chrono::milliseconds(100)) {
-                s.recording_ok = !archive.failed();
                 s.performance.recorder_high = archive.highWater();
                 update();
                 last_publish = std::chrono::steady_clock::now();
             }
         }
-        closeAdmission();
-        if (overflow_ && !processor.state().failed) {
-            Input i;
-            i.kind = Input::Kind::Failure;
-            i.time = processor.state().now;
-            i.clock_ns = processor.state().clock_ns;
-            i.reason = "input queue overflow";
-            apply(i);
-            stop_ = true;
+        waitProducer();
+        check();
+        if (input_.depth()) {
+            failure_.report(FailureCause::Transport);
+            throw Interrupted{};
         }
-        if (!ended && !processor.state().failed) {
+        if (!ended) {
             Input end;
             end.kind = Input::Kind::End;
             end.time = config_.synthetic ? processor.state().now : utcNow();
@@ -405,44 +492,61 @@ void LivePipeline::process() {
             end.reason = "feed ended or disconnected";
             apply(end);
         }
+        stage = FailureCause::Recording;
+        checkpoint(Stage::Finish);
         archive.finish(processor.state());
         while (!archive.done())
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (archive.failed())
-            throw std::runtime_error("Recording flush failed; recording incomplete");
-        recording_complete = true;
-    } catch (const std::exception &ex) {
-        stop_ = true;
-        if (!processor.state().failed) {
-            try {
-                Input fail;
-                fail.kind = Input::Kind::Failure;
-                fail.sequence = processor.state().processed + 1;
-                fail.time = processor.state().now;
-                fail.clock_ns = processor.state().clock_ns;
-                fail.reason = ex.what();
-                processor.apply(fail);
-            } catch (...) {
-            }
-        }
-        s.error = ex.what();
+        check();
+        s.recording_ok = !archive.failed();
+    } catch (const Interrupted &) {
+    } catch (const AccountingFailure &) {
+        failure_.report(FailureCause::Accounting);
+    } catch (const std::bad_alloc &) {
+        failure_.report(FailureCause::Resource);
     } catch (...) {
-        stop_ = true;
-        s.error = "Live processing exception; recording incomplete";
+        failure_.report(stage);
     }
     closeAdmission();
-    // Admission is permanently closed. FIFO IDs form a contiguous settled prefix.
-    if (in_flight)
-        settle(in_flight, CommandStatus::Failed);
-    while (s.command_ack < next_command_)
-        settle(s.command_ack + 1, CommandStatus::Cancelled);
-    s.recording_ok = recording_complete;
-    update();
-    if (!recording_complete) {
-        s.state = "Failed";
-        s.recording_ok = false;
-        publish(s);
+    if (writer) {
+        s.performance.recorder_high = writer->highWater();
+        s.performance.recorder_overflows = writer->overflows();
+        writer.reset();
     }
-    processing_done_ = true;
+    s.settlement = Settlement::Settled;
+    if (failure_.failed()) {
+        s.settlement = Settlement::Unreconciled;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            try {
+                checkpoint(Stage::Cleanup);
+                processor.abortSession();
+                s.settlement = Settlement::Settled;
+                break;
+            } catch (...) {
+                failure_.report(FailureCause::Cleanup);
+            }
+        }
+    }
+    const auto &paper = processor.state().paper;
+    if (paper.pending || paper.reserved_cash.units || paper.reserved_shares || paper.state == "Running") {
+        failure_.report(FailureCause::Cleanup);
+        s.settlement = Settlement::Unreconciled;
+    }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        try {
+            checkpoint(Stage::Publish);
+            update(true);
+            if (failure_.failed()) {
+                s.state = "Failed";
+                s.error = description(failure_.first.load());
+                s.paper_ready = s.transport_healthy = false;
+            }
+            return;
+        } catch (...) {
+            failure_.report(FailureCause::Publication);
+            if (attempt)
+                throw;
+        }
+    }
 }
-} // namespace trading_app_cli::live
+}

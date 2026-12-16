@@ -46,13 +46,11 @@ std::vector<Input> syntheticSession(std::size_t minutes) {
         add(Input::Kind::Quote, ms + 62010);
         inputs.back().quote = LiveQuote{
             Price{close - 900}, Price{close + 1100}, inputs.back().time, inputs.back().receipt_ns, {}};
-        // The next trade is later in receipt order despite its source time in the next minute.
         if (n < minutes) {
             add(Input::Kind::Trade, ms + 63000);
             inputs.back().trade = Trade{inputs.back().time, Price{close + 50}, quantity_scale, 100000 + n};
         }
     }
-    // Sort by logical arrival time, then assign fresh dispatch positions.
     std::stable_sort(inputs.begin(), inputs.end(),
                      [](const Input &a, const Input &b) { return a.clock_ns < b.clock_ns; });
     add(Input::Kind::Stop, static_cast<std::int64_t>(minutes) * 60000 + 64000);
@@ -161,4 +159,4 @@ std::vector<FaultResult> runFaultScenarios() {
         [](const auto &s) { return s.failed && s.paper.state == "Failed" && s.paper.pending == 0; });
     return report;
 }
-} // namespace trading_app_cli::live
+}

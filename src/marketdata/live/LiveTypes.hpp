@@ -1,6 +1,7 @@
 #pragma once
 #include "core/Types.hpp"
 #include "live/LiveSession.hpp"
+#include "live/LiveFailure.hpp"
 #include "live/Performance.hpp"
 #include <chrono>
 #include <optional>
@@ -8,7 +9,6 @@
 #include <vector>
 
 namespace trading_app_cli::live {
-// Observation quantities use 1e-8 base units. Historical Quantity remains whole shares.
 inline constexpr std::int64_t quantity_scale = 100'000'000;
 struct Trade {
     EventTime time{};
@@ -22,7 +22,6 @@ struct Bar {
     std::int64_t volume_atoms{};
     std::uint64_t sequence{};
 };
-// Explicit bridge for Stage 2: fractional volume is rejected, never truncated.
 inline std::optional<BarEvent> asWholeShareBar(const Bar& b, const Instrument& instrument) {
     if (b.volume_atoms % quantity_scale) return std::nullopt;
     return BarEvent{instrument,b.start,b.end,b.open,b.high,b.low,b.close,
@@ -34,7 +33,7 @@ struct Configuration {
     std::string symbol{"BTCUSDT"};
     std::string entitlement{"Public spot trades / USDT"};
     std::string recording_directory{"recordings"};
-    std::string api_key; // memory only; never serialized
+    std::string api_key;
     std::size_t queue_capacity{8192};
     bool bidask_enabled{},synthetic{};
     int bidask_poll_ms{2000};
@@ -52,8 +51,16 @@ struct CommandOutcome {
     std::uint64_t id;
     CommandStatus status;
 };
+struct EnvelopeCounts {
+    std::uint64_t offered{}, admitted{}, rejected{}, processed{}, failed{}, discarded{};
+};
+enum class Settlement { Pending, Settled, Unreconciled };
 struct Snapshot {
-    // Pipeline-local receipts. The archive retains its original processor watermark.
+    EnvelopeCounts envelopes;
+    FailureCause failure{FailureCause::None};
+    std::uint32_t secondary_failures{};
+    Settlement settlement{Settlement::Pending};
+    bool replay_eligible{};
     std::vector<CommandOutcome> outcomes;
     std::string session, state{"Disconnected"}, error, recording, symbol, unit, entitlement;
     std::uint64_t received{}, processed{}, rejected{}, duplicates{}, late{}, gaps{}, reconnects{}, queue_high{};

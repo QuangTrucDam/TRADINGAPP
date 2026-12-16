@@ -63,4 +63,4 @@ private:
     std::map<ExecutionId, ExecutionReport> applied_executions_;
 };
 
-} // namespace trading_app_cli
+}

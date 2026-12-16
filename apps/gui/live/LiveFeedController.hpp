@@ -24,4 +24,4 @@ class LiveFeedController final : public QObject {
     std::uint64_t pending_command_{};
     std::size_t period_{14};
 };
-} // namespace trading_app_desktop
+}

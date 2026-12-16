@@ -22,7 +22,7 @@ Price protectedPrice(Price reference, int bps, Side side) {
     return Price{side == Side::Buy ? checkedAdd(Money{reference.units}, Money{offset}).units
                                   : reference.units - offset};
 }
-} // namespace
+}
 void validateSession(const SessionConfiguration &c) {
     validateInstrument(c.instrument);
     if (c.instrument.symbol == "BTCUSDT")
@@ -170,7 +170,7 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
         const auto shares = reserved_shares_ - p.reserved_shares;
         const auto applied = account_.applyFill(execution);
         if (applied.status != FillApplyStatus::Applied)
-            throw std::logic_error("Live fill/account commit rejected");
+            throw AccountingFailure("Live fill/account commit rejected");
         executions_.push_back(std::move(execution));
         transitions_.push_back(std::move(transition));
         p = std::move(next);
@@ -338,4 +338,4 @@ std::vector<SessionTransition> LiveSession::takeTransitions() {
     transitions_.clear();
     return out;
 }
-} // namespace trading_app_cli::live
+}

@@ -49,7 +49,7 @@ namespace {
         const Money pnl = checkedAdd(realized,*valuation.unrealized);
         if(change!=pnl) throw std::logic_error("Portfolio equity/PnL reconciliation failed");
     }
-}// namespace
+}
 
 PortfolioAccounting::PortfolioAccounting(Money initialcash): initial_cash_(initialcash),cash_(initialcash){
     if (initialcash.units<0)
@@ -155,7 +155,6 @@ FillApplyResult PortfolioAccounting::applyFill(const ExecutionReport& fill){
     if (instrumentid == 0 || mark.units <= 0)
         throw std::invalid_argument("Mark requires a valid instrument ID and positive price");
 
-    // Marks may arrive while flat, before the first buy.
     auto next_marks = marks_;
     next_marks.insert_or_assign(instrumentid, mark);
     const auto valuation = valuePortfolio(cash_, positions_, next_marks);
@@ -202,4 +201,4 @@ PortfolioSnapshot PortfolioAccounting::snapshot() const{
 }   
 
 
-}// namespace trading_app_cli
+}

@@ -7,4 +7,4 @@ struct FaultResult {
     bool passed{};
 };
 std::vector<FaultResult> runFaultScenarios();
-} // namespace trading_app_cli::live
+}
