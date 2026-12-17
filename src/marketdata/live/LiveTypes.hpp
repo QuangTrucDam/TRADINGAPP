@@ -10,7 +10,7 @@
 #include <vector>
 
 namespace trading_app_cli::live {
-inline constexpr std::int64_t quantity_scale = 100'000'000;
+inline constexpr std::int64_t quantity_scale = market_volume_scale;
 struct Trade {
     EventTime time{};
     Price price{};
@@ -23,10 +23,13 @@ struct Bar {
     std::int64_t volume_atoms{};
     std::uint64_t sequence{}, trade_count{};
 };
+inline BarEvent asStrategyBar(const Bar& b, const Instrument& instrument) {
+    return {instrument,b.start,b.end,b.open,b.high,b.low,b.close,
+            b.volume_atoms / quantity_scale,b.sequence,b.volume_atoms % quantity_scale};
+}
 inline std::optional<BarEvent> asWholeShareBar(const Bar& b, const Instrument& instrument) {
     if (b.volume_atoms % quantity_scale) return std::nullopt;
-    return BarEvent{instrument,b.start,b.end,b.open,b.high,b.low,b.close,
-                    b.volume_atoms / quantity_scale,b.sequence};
+    return asStrategyBar(b, instrument);
 }
 struct Configuration {
     Provider provider{Provider::Binance};

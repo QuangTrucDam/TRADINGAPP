@@ -7,6 +7,7 @@
 #include <functional>
 #include <mutex>
 #include <thread>
+#include <utility>
 namespace trading_app_cli::live {
 class LivePipeline {
   public:
@@ -28,9 +29,11 @@ class LivePipeline {
   private:
     friend struct PipelineProbe;
     friend struct FailureProbe;
+    friend struct PaperProbe;
     enum class Stage { NetworkStart, Initialize, AfterApply, Record, Cleanup, Finish, Publish };
     struct Hooks {
         RecorderOptions recorder;
+        std::function<std::pair<std::int64_t, EventTime>(const Envelope &)> dispatchClock;
         std::function<void(Stage, const ProcessorState *)> point;
     };
     using DispatchHook = std::function<void(const Input &, const ProcessorState &)>;

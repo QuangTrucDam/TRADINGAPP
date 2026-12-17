@@ -4,6 +4,7 @@
 #include "ProviderStreamClient.hpp"
 #include "SessionArchive.hpp"
 #include "live/SyntheticSession.hpp"
+#include "live/TimingReporter.hpp"
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QUuid>
@@ -252,7 +253,8 @@ void LivePipeline::runProcessor() {
     s.state = "Connecting";
     s.recording = (std::filesystem::path(config_.recording_directory) / (session_ + ".jsonl")).string();
     LiveProcessor processor(config_.symbol, config_.provider);
-    TimingSeries queue_wait, core, receipt_commit, decision_submit;
+    TimingReporter reporter;
+    auto &[queue_wait, core, receipt_commit, decision_submit] = reporter.samples;
     bool ended = false;
     auto &in_flight = command_in_flight_;
     auto stage = FailureCause::Recording;
@@ -309,10 +311,7 @@ void LivePipeline::runProcessor() {
         s.equity_feed = config_.provider == Provider::Finnhub && !p.failed && config_.symbol != "BTCUSDT";
         s.quote_quality = p.quote_quality;
         s.queue_high = input_.highWater();
-        s.performance.queue_wait = queue_wait.summary();
-        s.performance.core_processing = core.summary();
-        s.performance.receipt_to_commit = receipt_commit.summary();
-        s.performance.decision_to_submit = decision_submit.summary();
+        reporter.publish(s.performance, terminal);
         s.performance.queue_high = input_.highWater();
         s.performance.queue_depth = input_.depth();
         s.performance.input_overflows = overflow_ ? input_.rejected() : 0;
@@ -406,8 +405,10 @@ void LivePipeline::runProcessor() {
             i.receipt_ns = e.receipt_ns;
             const bool obsolete = e.epoch && kind != Input::Kind::Connected &&
                                   e.epoch != processor.state().quote_quality.epoch;
-            i.clock_ns = std::max(obsolete ? std::int64_t{} : e.receipt_ns, elapsed(origin_));
-            i.dispatch_utc = utcNow();
+            const auto [steady, utc] = hooks_.dispatchClock ? hooks_.dispatchClock(e)
+                : std::pair{elapsed(origin_), utcNow()};
+            i.clock_ns = std::max(obsolete ? std::int64_t{} : e.receipt_ns, steady);
+            i.dispatch_utc = utc;
             i.time = obsolete ? *i.dispatch_utc : std::max(e.receipt_utc, *i.dispatch_utc);
             return i;
         };

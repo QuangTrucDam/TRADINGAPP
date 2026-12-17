@@ -16,6 +16,8 @@ QJsonObject recordingMetadata(const QJsonObject &source);
 void validateMetadata(const QJsonObject &);
 QJsonObject resultJson(const ProcessingResult &, bool legacy = false);
 QJsonObject stateJson(const ProcessorState &, bool legacy = false);
+QByteArray encodeStep(const Input &, const ProcessingResult &, const ProcessorState &,
+                      std::optional<std::int64_t> processing_ns);
 enum class Integrity { Complete, Prefix, KnownLoss, Failed, Corrupt, Unsupported, Cancelled };
 struct Archive {
     std::string path, reason;

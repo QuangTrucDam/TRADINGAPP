@@ -14,6 +14,7 @@ inline void validateHistoricalBar(const BarEvent& bar, const Instrument& instrum
     if (bar.instrument != instrument || bar.source_sequence == 0
         || bar.open.units <= 0 || bar.high.units <= 0 || bar.low.units <= 0
         || bar.close.units <= 0 || bar.volume < 0
+        || bar.volume_remainder < 0 || bar.volume_remainder >= market_volume_scale
         || bar.low.units > std::min(bar.open.units, bar.close.units)
         || std::max(bar.open.units, bar.close.units) > bar.high.units)
         throw std::invalid_argument("Invalid normalized historical bar");

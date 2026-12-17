@@ -23,13 +23,21 @@ class TimingSeries {
         maximum_ = std::max(maximum_, ns);
     }
     TimingSummary summary() const {
+        auto copy = *this;
+        return copy.summarizeInPlace();
+    }
+
+  private:
+    friend class TimingReporter;
+    // Destructive ordering is safe only on a disposable snapshot.
+    TimingSummary summarizeInPlace() noexcept {
         TimingSummary s;
         s.count = count_;
         s.retained = values_.size();
         s.maximum_us = maximum_ / 1000.;
         if (values_.empty())
             return s;
-        auto sorted = values_;
+        auto &sorted = values_;
         std::sort(sorted.begin(), sorted.end());
         auto percentile = [&](double p) {
             return sorted[static_cast<std::size_t>((sorted.size() - 1) * p)] / 1000.;
@@ -43,13 +51,16 @@ class TimingSeries {
         return s;
     }
 
-  private:
     std::vector<std::int64_t> values_;
     std::uint64_t count_{};
     std::int64_t maximum_{};
 };
-struct PerformanceSnapshot {
-    TimingSummary queue_wait, core_processing, receipt_to_commit, snapshot_age, decision_to_submit;
+struct TimingReport {
+    TimingSummary queue_wait, core_processing, receipt_to_commit, decision_to_submit;
+    std::int64_t sampled_ns{}; // steady clock, zero until the first completed window
+};
+struct PerformanceSnapshot : TimingReport {
+    TimingSummary snapshot_age;
     double duration_seconds{}, events_per_second{};
     std::uint64_t queue_high{}, recorder_high{}, queue_depth{}, recorder_depth{}, input_overflows{},
         recorder_overflows{};

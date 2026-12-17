@@ -13,6 +13,7 @@
 #include <QThread>
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <map>
 #include <set>
@@ -368,6 +369,12 @@ QJsonObject resultJson(const ProcessingResult &r, bool legacy) {
     for (const auto &t : r.transitions) {
         const auto reason = legacy || t.kind == "decision" ? t.reason : safeReason(t.reason);
         QJsonObject o{{"kind", text(t.kind)}, {"reason", text(reason)}};
+        if (t.valuation && !legacy) {
+            o["bar_end_ns"] = number(t.valuation->bar_end.time_since_epoch().count());
+            o["evaluated_ns"] = number(t.valuation->evaluated_at.time_since_epoch().count());
+            if (t.valuation->close_equity)
+                o["close_equity"] = number(t.valuation->close_equity->units);
+        }
         if (t.order)
             o["order"] = orderJson(*t.order, legacy);
         if (t.execution)
@@ -443,9 +450,15 @@ QJsonObject stateJson(const ProcessorState &s, bool legacy) {
     return o;
 }
 namespace {
-QJsonObject policies() {
+QJsonObject r4Policies() {
     return {{"event","normalized-1"}, {"interpreter","dispatch-1"}, {"strategy","R1A"},
             {"execution","paper-1"}, {"accounting","R1B"}, {"market_data","R3D"}};
+}
+QJsonObject policies() {
+    auto p = r4Policies();
+    p["strategy"] = "R5";
+    p["execution"] = "paper-2-full-fill-unlimited";
+    return p;
 }
 }
 QJsonObject recordingMetadata(const QJsonObject &source) {
@@ -464,7 +477,7 @@ QJsonObject recordingMetadata(const QJsonObject &source) {
     return m;
 }
 void validateMetadata(const QJsonObject &m) {
-    if (m["schema"] != 4 || m["policies"] != policies() || m.contains("required"))
+    if (m["schema"] != 4 || (m["policies"] != policies() && m["policies"] != r4Policies()) || m.contains("required"))
         throw UnsupportedArchive("Unsupported schema, policy or required extension");
     const auto crypto = m["provider"] == "binance";
     static const QRegularExpression symbol("^[A-Z0-9:._/-]{1,64}\\z"), hash("^[a-f0-9]{64}\\z");
@@ -502,15 +515,157 @@ QString commandResult(const Input &i, const ProcessingResult &r) {
     return "applied";
 }
 }
+namespace {
+// Schema 4 only. Keys are fixed ASCII literals in Qt's compact object order.
+// Let Qt encode dynamic strings, floating point, and all financial records.
+// Only exact decimal integer strings and booleans bypass the DOM.
+void scalar(QByteArray &out, const QJsonValue &value) {
+    const auto array = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
+    out.append(array.constData() + 1, array.size() - 2);
+}
+void exact(QByteArray &out, auto value) {
+    char digits[32]; // sign + 20 decimal digits + quotes
+    digits[0] = '"';
+    auto result = std::to_chars(digits + 1, digits + sizeof(digits) - 1, value);
+    if (result.ec != std::errc{})
+        throw std::overflow_error("Archive integer too wide");
+    *result.ptr = '"';
+    out.append(digits, result.ptr + 1 - digits);
+}
+void appendCommit(QByteArray &out, const ProcessorState &s) {
+    const auto &c = s.channels;
+    const auto &q = s.quote_quality;
+    auto integerField = [&](const char *key, auto value) {
+        out += key;
+        exact(out, value);
+    };
+    auto flag = [&](const char *key, bool value) {
+        out += key;
+        out += value ? "true" : "false";
+    };
+    auto optional = [&](const char *key, auto value) {
+        if (value) integerField(key, *value);
+    };
+    out += R"({"channels":{)";
+    if (c.ack_ns) integerField(R"("ack_ns":)", *c.ack_ns);
+    if (c.ack_ns) out += ',';
+    flag(R"("clock_fault":)", c.clock_fault);
+    optional(R"(,"connected_ns":)", c.connected_ns);
+    optional(R"(,"first_trade_ns":)", c.first_trade_ns);
+    optional(R"(,"heartbeat_ns":)", c.heartbeat_ns);
+    out += R"(,"quote":)";
+    scalar(out, wire(channels, c.quote_status));
+    optional(R"(,"quote_ns":)", c.quote_ns);
+    flag(R"(,"require_trade":)", c.require_trade);
+    flag(R"(,"trade_active":)", c.tradeActive(s.now,s.clock_ns));
+    optional(R"(,"trade_ns":)", c.trade_ns);
+    if (c.trade_time) integerField(R"(,"trade_time":)", c.trade_time->time_since_epoch().count());
+    integerField(R"(},"clock_ns":)", s.clock_ns);
+    integerField(R"(,"command_ack":)", s.command_ack);
+    flag(R"(,"connected":)", s.connected);
+    integerField(R"(,"discarded_batches":)", s.discarded_batches);
+    integerField(R"(,"duplicates":)", s.duplicates);
+    if (s.ema) {
+        out += R"(,"ema":)";
+        scalar(out,*s.ema);
+    }
+    out += R"(,"error":)";
+    scalar(out,text(safeReason(s.error)));
+    flag(R"(,"failed":)", s.failed);
+    out += R"(,"feed_state":)";
+    scalar(out,text(s.feed_state));
+    if (s.forming) {
+        const auto &b = *s.forming;
+        integerField(R"(,"forming":{"close":)", b.close.units);
+        integerField(R"(,"end":)", b.end.time_since_epoch().count());
+        integerField(R"(,"high":)", b.high.units);
+        integerField(R"(,"low":)", b.low.units);
+        integerField(R"(,"open":)", b.open.units);
+        integerField(R"(,"sequence":)", b.sequence);
+        integerField(R"(,"start":)", b.start.time_since_epoch().count());
+        integerField(R"(,"trade_count":)", b.trade_count);
+        integerField(R"(,"volume_atoms":)", b.volume_atoms);
+        out += '}';
+    }
+    integerField(R"(,"gaps":)", s.gaps);
+    integerField(R"(,"indicator_period":)", s.indicator_period);
+    integerField(R"(,"indicator_resets":)", s.indicator_resets);
+    if (s.last) {
+        out += R"(,"last":)";
+        out += canonical(tradeJson(*s.last));
+    }
+    integerField(R"(,"late":)", s.late);
+    out += R"(,"paper":)";
+    out += canonical(paperJson(s.paper,false));
+    out += R"(,"paper_gate":)";
+    scalar(out,text(s.paper.blocked_reason));
+    out += R"(,"pending_orders":[)";
+    bool first = true;
+    for (const auto &order : s.paper.pending_orders) {
+        if (!first) out += ',';
+        out += canonical(orderJson(order,false));
+        first = false;
+    }
+    integerField(R"(],"processed":)", s.processed);
+    if (s.quote) {
+        out += R"(,"quote":)";
+        out += canonical(quoteJson(*s.quote));
+    }
+    integerField(R"(,"quote_quality":{"accepted":)", q.accepted);
+    flag(R"(,"blocked":)", q.blocked);
+    integerField(R"(,"conflicts":)", q.conflicts);
+    integerField(R"(,"duplicates":)", q.duplicates);
+    integerField(R"(,"epoch":)", q.epoch);
+    integerField(R"(,"invalid":)", q.invalid);
+    integerField(R"(,"invalid_time":)", q.invalid_time);
+    integerField(R"(,"obsolete":)", q.obsolete);
+    integerField(R"(,"outdated":)", q.outdated);
+    integerField(R"(},"quotes":)", s.quotes);
+    integerField(R"(,"reconnects":)", s.reconnects);
+    integerField(R"(,"rejected":)", s.rejected);
+    if (s.rsi) {
+        out += R"(,"rsi":)";
+        scalar(out,*s.rsi);
+    }
+    integerField(R"(,"sealed_through":)", s.sealed_through.time_since_epoch().count());
+    if (s.sma) {
+        out += R"(,"sma":)";
+        scalar(out,*s.sma);
+    }
+    flag(R"(,"subscribed":)", s.subscribed);
+    integerField(R"(,"time":)", s.now.time_since_epoch().count());
+    integerField(R"(,"trades":)", s.trades);
+    integerField(R"(,"warmup":)", s.warmup);
+    integerField(R"(,"watermark":)", s.watermark.time_since_epoch().count());
+    out += '}';
+}
+}
+
+QByteArray encodeStep(const Input &in, const ProcessingResult &result, const ProcessorState &state,
+                      std::optional<std::int64_t> processing_ns) {
+    QByteArray out;
+    out.reserve(3072);
+    out += R"({"command":)";
+    scalar(out,commandResult(in,result));
+    out += R"(,"commit":)";
+    appendCommit(out,state);
+    out += R"(,"input":)";
+    out += canonical(inputJson(in));
+    out += R"(,"kind":"step","output":)";
+    out += canonical(resultJson(result));
+    if (processing_ns) {
+        out += R"(,"processing_ns":)";
+        exact(out,*processing_ns);
+    }
+    out += '}';
+    return out;
+}
 void ArchiveWriter::step(const Input &in, const ProcessingResult &result, const ProcessorState &state,
                          std::optional<std::int64_t> processing_ns) {
     if (ended_ || in.sequence != recorder_.progress().admitted + 1 || state.processed != in.sequence)
         throw std::invalid_argument("Non-contiguous processor dispatch");
-    QJsonObject body{{"kind","step"}, {"input",inputJson(in)}, {"output",resultJson(result)},
-                     {"command",commandResult(in,result)}, {"commit",stateJson(state)}};
-    if (processing_ns)
-        body["processing_ns"] = number(*processing_ns);
-    write(body,RecordType::Step);
+    if (closed_ || !recorder_.append({encodeStep(in,result,state,processing_ns),RecordType::Step}))
+        throw std::runtime_error("Audit recorder unavailable/overflow");
     ended_ = in.kind == K::End;
 }
 void ArchiveWriter::finish(const ProcessorState &state, const Snapshot *snapshot) {
@@ -609,7 +764,9 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
         const auto symbol = string(archive.metadata, "symbol");
         const auto provider = archive.metadata.value("provider").toString();
         LiveProcessor processor(symbol, provider == "binance" || (provider.isEmpty() && symbol == "BTCUSDT")
-                                            ? Provider::Binance : Provider::Finnhub);
+                                            ? Provider::Binance : Provider::Finnhub,
+                                legacy || archive.metadata["policies"] == r4Policies()
+                                    ? PaperPolicy::R4 : PaperPolicy::R5);
         std::optional<std::int64_t> origin;
         visitSteps(archive, [&](const QJsonObject &step, const Archive &location) {
             auto input = inputFromJson(step.value("input").toObject());
@@ -887,6 +1044,8 @@ ReviewResult reviewRecording(const std::string &path, double speed, std::atomic<
     const auto policy = legacy ? (a.metadata["market_data_policy"] == "R3" ?
         "R3 market policy only" : "undeclared historical policies") :
         a.metadata["policies"] == policies() ?
+        "normalized-1 / dispatch-1 / strategy R5 / paper-2 full fills, unlimited liquidity / accounting R1B / market R3D" :
+        a.metadata["policies"] == r4Policies() ?
         "normalized-1 / dispatch-1 / strategy R1A / paper-1 / accounting R1B / market R3D" : "unknown";
     auto report = QString("Session %1 · schema %2 · %3\n\n%4 · sealed segments %5 · verified inputs %6\n\n"
                           "Transport gaps %7 · discarded batches %8 · market tape completeness unverified.\n\n")

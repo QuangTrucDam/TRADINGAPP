@@ -47,6 +47,8 @@ namespace trading_app_cli{
         bool operator==(const Instrument&) const=default;
     };
 
+    inline constexpr std::int64_t market_volume_scale = 100'000'000;
+
     struct BarEvent
     {
         Instrument instrument;
@@ -58,6 +60,9 @@ namespace trading_app_cli{
         Price close{};
         Quantity volume{};
         std::uint64_t source_sequence{};
+        // Exact observed volume = volume + volume_remainder / market_volume_scale.
+        // Historical CSV bars have a zero remainder. Orders still use integral Quantity.
+        std::int64_t volume_remainder{};
         bool operator==(const BarEvent&) const = default;
     };
     

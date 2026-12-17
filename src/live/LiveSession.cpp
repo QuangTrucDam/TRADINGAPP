@@ -13,6 +13,17 @@ static_assert(std::is_nothrow_move_constructible_v<PaperOrder> &&
 static_assert(std::is_nothrow_move_constructible_v<ExecutionReport> &&
               std::is_nothrow_move_constructible_v<SessionTransition>);
 namespace {
+// A later fill or expiry can throw after earlier ones committed. Compact
+// exactly once on either exit, preserving survivors and their direction.
+struct ActiveScan {
+    std::vector<std::size_t> &active;
+    const std::vector<PaperOrder> &history;
+    ~ActiveScan() noexcept {
+        std::erase_if(active, [this](std::size_t index) noexcept {
+            return history[index].order.status != OrderStatus::Accepted;
+        });
+    }
+};
 std::size_t warmup(const StrategyConfiguration &c) {
     return c.kind == StrategyKind::Momentum || c.kind == StrategyKind::VNMomentum ? c.lookback + 1 : 1;
 }
@@ -73,8 +84,8 @@ bool freshQuote(const LiveQuote &q, EventTime now, std::int64_t ns, std::chrono:
            classifyQuote(q, {}, Provider::Finnhub, now, ns) == QuoteDecision::Accept &&
            now - *q.source_time <= age && nanoseconds(ns - q.receipt_ns) <= age;
 }
-LiveSession::LiveSession(SessionConfiguration c, std::string id)
-    : config_(std::move(c)), id_(std::move(id)), account_(config_.initial_cash),
+LiveSession::LiveSession(SessionConfiguration c, std::string id, PaperPolicy policy)
+    : policy_(policy), config_(std::move(c)), id_(std::move(id)), account_(config_.initial_cash),
       strategy_(createStrategy(config_.strategy, config_.instrument)) {
     validateSession(config_);
     if (id_.empty())
@@ -86,9 +97,9 @@ LiveSession::LiveSession(SessionConfiguration c, std::string id)
 }
 std::vector<Order> LiveSession::pendingOrders() const {
     std::vector<Order> out;
-    for (const auto &p : orders_)
-        if (p.order.status == OrderStatus::Accepted)
-            out.push_back(p.order);
+    out.reserve(active_.size());
+    for (auto index : active_)
+        out.push_back(orders_[index].order);
     return out;
 }
 bool LiveSession::ready(EventTime now, std::int64_t ns) const {
@@ -114,13 +125,15 @@ void LiveSession::expire(PaperOrder &p, std::string reason) {
     ++expiries_;
 }
 void LiveSession::expireAll(const std::string &reason) {
-    for (auto &p : orders_)
-        expire(p, reason);
+    ActiveScan scan{active_, orders_};
+    for (auto index : active_)
+        expire(orders_[index], reason);
 }
 void LiveSession::expireDue(std::int64_t ns) {
-    for (auto &p : orders_)
-        if (ns >= p.expiry_ns)
-            expire(p, "order timeout");
+    ActiveScan scan{active_, orders_};
+    for (auto index : active_)
+        if (ns >= orders_[index].expiry_ns)
+            expire(orders_[index], "order timeout");
 }
 void LiveSession::setHealth(bool healthy, EventTime now, std::int64_t ns, std::uint64_t) {
     latest_time_ = now;
@@ -128,7 +141,10 @@ void LiveSession::setHealth(bool healthy, EventTime now, std::int64_t ns, std::u
     if (!healthy) {
         expireAll("feed integrity lost");
         quote_.reset();
-        strategy_->reset();
+        // Script indices belong to the account lifetime. Lost continuity invalidates
+        // rolling price windows but must never repeat an already consumed action.
+        if (policy_ == PaperPolicy::R4 || config_.strategy.kind != StrategyKind::Scripted)
+            strategy_->reset();
         warmup_bars_ = 0;
     }
     healthy_ = healthy;
@@ -154,8 +170,10 @@ void LiveSession::onQuote(const LiveQuote &q, EventTime now, std::int64_t ns, st
     expireDue(ns);
     if (!running() || !healthy_ || !trade_active_ || !freshQuote(q, now, ns, config_.quote_max_age))
         return;
-    for (auto &p : orders_) {
-        if (p.order.status != OrderStatus::Accepted || seq <= p.order.submission_dispatch_sequence ||
+    ActiveScan scan{active_, orders_};
+    for (auto index : active_) {
+        auto &p = orders_[index];
+        if (seq <= p.order.submission_dispatch_sequence ||
             q.receipt_ns < p.submitted_ns)
             continue;
         if (p.order.request.side == Side::Buy &&
@@ -233,20 +251,19 @@ void LiveSession::submit(const OrderRequest &request, EventTime now, std::int64_
             reason = "invalid instrument/strategy/order";
         else if (request.quantity <= 0 || request.quantity > config_.maximum_order_quantity)
             reason = "order quantity limit";
-        else if (pendingOrders().size() >= config_.maximum_pending)
+        else if (active_.size() >= config_.maximum_pending)
             reason = "pending order limit";
         else {
             
             bool duplicate = false;
             Quantity pending_buys = 0;
-            for (const auto &old : orders_)
-                if (old.order.status == OrderStatus::Accepted) {
-                    if (old.order.submission_dispatch_sequence == seq &&
-                        old.order.request.side == request.side)
-                        duplicate = true;
-                    if (old.order.request.side == Side::Buy)
-                        pending_buys += old.order.request.quantity;
-                }
+            for (auto index : active_) {
+                const auto &old = orders_[index].order;
+                if (old.submission_dispatch_sequence == seq && old.request.side == request.side)
+                    duplicate = true;
+                if (old.request.side == Side::Buy)
+                    pending_buys += old.request.quantity;
+            }
             if (duplicate)
                 reason = "duplicate submission at decision position";
             p.protection = protectedPrice(request.side == Side::Buy ? quote_->ask : quote_->bid,
@@ -291,6 +308,12 @@ void LiveSession::submit(const OrderRequest &request, EventTime now, std::int64_
     SessionTransition transition{"order", reason, p, {}};
     orders_.reserve(orders_.size() + 1);
     transitions_.reserve(transitions_.size() + 1);
+    // Reserve on first admission, after validation but before any commit.
+    // The limit check above guarantees space. All remaining moves are noexcept.
+    if (reason.empty()) {
+        active_.reserve(config_.maximum_pending);
+        active_.push_back(orders_.size());
+    }
     orders_.push_back(std::move(p));
     transitions_.push_back(std::move(transition));
     reserved_cash_ = cash;
@@ -306,8 +329,14 @@ void LiveSession::onBar(const BarEvent &bar, EventTime now, std::int64_t ns, std
     ++bars_;
     ++warmup_bars_;
     expireDue(ns);
-    auto requests = strategy_->onBar(bar, account_.snapshot(), PendingOrderView(pendingOrders()));
+    // Cash, holdings and pending orders are known at dispatch. Price information
+    // for the strategy ends at this bar, even during the sealing grace interval.
+    const auto view = policy_ == PaperPolicy::R4 ? account_.snapshot()
+        : account_.snapshotAtMark(config_.instrument.id, bar.close);
+    auto requests = strategy_->onBar(bar, view, PendingOrderView(pendingOrders()));
     transitions_.push_back({"decision", std::to_string(requests.size()) + " request(s)", {}, {}});
+    if (policy_ == PaperPolicy::R5)
+        transitions_.back().valuation = DecisionValuation{bar.end, now, view.equity};
     const auto decision = std::chrono::steady_clock::now();
     for (const auto &request : requests) {
         submit(request, now, ns, seq);
@@ -346,10 +375,10 @@ PaperSnapshot LiveSession::snapshot() const {
     s.rejected = rejections_;
     s.expired = expiries_;
     s.mark_time = mark_time_;
-    for (const auto &order : orders_)
-        if (order.order.status == OrderStatus::Accepted)
-            s.pending_orders.push_back(order);
-    s.pending = s.pending_orders.size();
+    s.pending = active_.size();
+    s.pending_orders.reserve(s.pending);
+    for (auto index : active_)
+        s.pending_orders.push_back(orders_[index]);
     s.warmup_required = warmup(config_.strategy);
     s.warmup_completed = warmup_bars_;
     s.blocked_reason = !running()                         ? state_

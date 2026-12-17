@@ -132,10 +132,17 @@ void TradingEngine::processProposal(const FillProposal& proposal, const Executio
     (void)checkedNext(statistics_.execution_attempts);
     (void)checkedNext(statistics_.executions_filled);
     (void)checkedNext(statistics_.executions_rejected);
-    std::optional<PortfolioAccounting> candidate;
+    auto commitLog = [&] {
+        executions_.push_back({report, opportunity.context, opportunity.source_sequence});
+        try {
+            broker_.recordExecution(report);
+        } catch (...) {
+            executions_.pop_back();
+            throw;
+        }
+    };
     if (report.status == OrderStatus::Filled) {
-        candidate.emplace(account_);
-        const auto applied = candidate->applyFill(report);
+        const auto applied = account_.applyAndLog(report, commitLog);
         if (applied.status == FillApplyStatus::Rejected) {
             if (applied.reason != FillRejectReason::InsufficientCash
                 && applied.reason != FillRejectReason::InsufficientHoldings)
@@ -145,20 +152,15 @@ void TradingEngine::processProposal(const FillProposal& proposal, const Executio
             report.price = {};
             report.fee = {};
             report.reason = applied.detail;
-        } else if (applied.status != FillApplyStatus::Applied
-            && applied.status != FillApplyStatus::AlreadyApplied) {
+            commitLog();
+        } else if (applied.status == FillApplyStatus::AlreadyApplied) {
+            commitLog();
+        } else if (applied.status != FillApplyStatus::Applied) {
             throw std::logic_error("Unknown accounting outcome");
         }
+    } else {
+        commitLog();
     }
-    static_assert(std::is_nothrow_move_assignable_v<PortfolioAccounting>);
-    executions_.push_back({report, opportunity.context, opportunity.source_sequence});
-    try {
-        broker_.recordExecution(report);
-    } catch (...) {
-        executions_.pop_back();
-        throw;
-    }
-    if (report.status == OrderStatus::Filled) account_ = std::move(*candidate);
     increment(statistics_.execution_attempts);
     if (report.status == OrderStatus::Filled) increment(statistics_.executions_filled);
     else increment(statistics_.executions_rejected);

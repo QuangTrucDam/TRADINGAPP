@@ -3,6 +3,7 @@
 #include "core/Types.hpp"
 #include "core/Validation.hpp"
 
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -51,8 +52,14 @@ public:
     Money unrealizedPnl() const;
     std::optional<Money> equity() const;
     PortfolioSnapshot snapshot() const;
+    PortfolioSnapshot snapshotAtMark(InstrumentId id, Price price) const;
 
 private:
+    friend class TradingEngine;
+    // The historical engine's synchronous log commit cannot re-enter this
+    // account. On failure it must leave the order and log unchanged.
+    FillApplyResult applyAndLog(const ExecutionReport&, const std::function<void()>& commitLog);
+    PortfolioSnapshot snapshotWithMarks(const std::map<InstrumentId, Price>& marks) const;
     Money initial_cash_{};
     Money cash_{};
     Money realized_pnl_{};

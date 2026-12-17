@@ -3,6 +3,7 @@
 
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace trading_app_cli {
@@ -58,7 +59,12 @@ PortfolioAccounting::PortfolioAccounting(Money initialcash): initial_cash_(initi
     }
 }
 
-FillApplyResult PortfolioAccounting::applyFill(const ExecutionReport& fill){
+FillApplyResult PortfolioAccounting::applyFill(const ExecutionReport& fill) {
+    return applyAndLog(fill, {});
+}
+
+FillApplyResult PortfolioAccounting::applyAndLog(const ExecutionReport& fill,
+                                                const std::function<void()>& commitLog) {
     const auto previous = applied_executions_.find(fill.execution_id);
     if(previous!= applied_executions_.end()){
         if(previous->second==fill){
@@ -134,16 +140,26 @@ FillApplyResult PortfolioAccounting::applyFill(const ExecutionReport& fill){
         throw std::logic_error(" Invalid candidate position state");
 
     auto next_positions = positions_;
-    auto next_executions = applied_executions_;
-
     next_positions.insert_or_assign(fill.instrument.id, std::move(next_position));
-    next_executions.emplace(fill.execution_id, fill);
-     
     const auto valuation = valuePortfolio(next_cash,next_positions, marks_);
     checkReconciliation(valuation, initial_cash_, next_realized);
 
+    // Keep the entire duplicate ledger. Single-element map emplacement can
+    // throw (including copying report strings), with no effect on failure.
+    // The new identity remains private to this owner until log commit.
+    const auto [identity, inserted] = applied_executions_.emplace(fill.execution_id, fill);
+    if (!inserted)
+        throw std::logic_error("Execution identity changed during validation");
+    try {
+        if (commitLog) commitLog();
+    } catch (...) {
+        applied_executions_.erase(identity); // iterator erase never compares keys or allocates
+        throw;
+    }
+    static_assert(noexcept(positions_.swap(next_positions)));
+    static_assert(std::is_nothrow_copy_assignable_v<Money>);
+    static_assert(std::is_nothrow_default_constructible_v<std::string>);
     positions_.swap(next_positions);
-    applied_executions_.swap(next_executions);
     cash_ = next_cash;
     realized_pnl_ = next_realized;
     total_fees_ = next_fees;
@@ -182,8 +198,20 @@ std::optional<Money> PortfolioAccounting::equity() const {
     return valuePortfolio(cash_, positions_, marks_).equity;
 }
 
-PortfolioSnapshot PortfolioAccounting::snapshot() const{
-    const auto valuation = valuePortfolio(cash_, positions_,marks_);
+PortfolioSnapshot PortfolioAccounting::snapshot() const {
+    return snapshotWithMarks(marks_);
+}
+
+PortfolioSnapshot PortfolioAccounting::snapshotAtMark(InstrumentId id, Price price) const {
+    if (!id || price.units <= 0)
+        throw std::invalid_argument("Invalid valuation mark");
+    auto marks = marks_;
+    marks.insert_or_assign(id, price);
+    return snapshotWithMarks(marks);
+}
+
+PortfolioSnapshot PortfolioAccounting::snapshotWithMarks(const std::map<InstrumentId, Price>& marks) const {
+    const auto valuation = valuePortfolio(cash_, positions_, marks);
     PortfolioSnapshot results;
     results.initial_cash = initial_cash_;
     results.cash=cash_;
@@ -193,8 +221,8 @@ PortfolioSnapshot PortfolioAccounting::snapshot() const{
     results.unrealized_pnl=valuation.unrealized;
     for(const auto& [id,position]:positions_){
         Position pos = position;
-        const auto mark =marks_.find(id);
-        pos.mark=mark==marks_.end()?std::nullopt:std::optional<Price>{mark->second};
+        const auto mark = marks.find(id);
+        pos.mark=mark==marks.end()?std::nullopt:std::optional<Price>{mark->second};
         results.positions.push_back(std::move(pos));
     }
     return results;

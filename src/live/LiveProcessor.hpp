@@ -60,7 +60,7 @@ struct ProcessorState {
 class LiveProcessor {
   public:
     explicit LiveProcessor(std::string symbol);
-    LiveProcessor(std::string symbol, Provider provider);
+    LiveProcessor(std::string symbol, Provider provider, PaperPolicy policy = PaperPolicy::R5);
     void abortSession();
     ProcessingResult apply(const Input &);
     const ProcessorState &state() const { return state_; }
@@ -70,6 +70,7 @@ class LiveProcessor {
     void collect(ProcessingResult &);
     std::string symbol_;
     Provider provider_;
+    PaperPolicy policy_;
     ProcessorState state_;
     LiveBarBuilder builder_;
     IndicatorSeries indicators_;

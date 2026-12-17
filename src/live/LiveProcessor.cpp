@@ -4,8 +4,8 @@
 namespace trading_app_cli::live {
 LiveProcessor::LiveProcessor(std::string symbol)
     : LiveProcessor(symbol, symbol == "BTCUSDT" ? Provider::Binance : Provider::Finnhub) {}
-LiveProcessor::LiveProcessor(std::string symbol, Provider provider)
-    : symbol_(std::move(symbol)), provider_(provider) {}
+LiveProcessor::LiveProcessor(std::string symbol, Provider provider, PaperPolicy policy)
+    : symbol_(std::move(symbol)), provider_(provider), policy_(policy) {}
 void LiveProcessor::abortSession() {
     state_.failed = true;
     state_.connected = state_.subscribed = false;
@@ -274,9 +274,9 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
                     state_.bars.erase(state_.bars.begin());
                 indicators_.add(static_cast<double>(bar.close.units) / usd_scale);
                 if (session_ && session_->running()) {
-                    const auto converted = asWholeShareBar(bar, session_->configuration().instrument);
-                    if (converted)
-                        session_->onBar(*converted, in.time, in.clock_ns, in.sequence);
+                    const auto converted = asStrategyBar(bar, session_->configuration().instrument);
+                    if (policy_ == PaperPolicy::R5 || !converted.volume_remainder)
+                        session_->onBar(converted, in.time, in.clock_ns, in.sequence);
                     else {
                         ++state_.gaps;
                         session_->setHealth(false, in.time, in.clock_ns, in.sequence);
@@ -326,7 +326,7 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
                 !freshQuote(*state_.quote, in.time, in.clock_ns, in.configuration->quote_max_age))
                 throw std::invalid_argument(
                     "Start needs recent trades and fresh timestamped bid/ask");
-            session_ = std::make_unique<LiveSession>(*in.configuration, in.session_id);
+            session_ = std::make_unique<LiveSession>(*in.configuration, in.session_id, policy_);
             session_->setHealth(true, in.time, in.clock_ns, in.sequence);
             if (state_.last)
                 session_->onTrade(state_.last->price, state_.last->time);

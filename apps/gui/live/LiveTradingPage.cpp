@@ -29,6 +29,7 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <array>
 #include <ctime>
 #ifdef __linux__
@@ -95,7 +96,7 @@ struct LiveTradingPage::Ui {
     QGroupBox *configuration{};
     LiveMarketChart *chart{};
     QTableWidget *orders{};
-    std::array<QLabel *, 12> account{};
+    std::array<QLabel *, 13> account{};
     Snapshot snapshot;
     TimingSeries gui_observation_age;
     std::uint64_t observed_version{};
@@ -149,8 +150,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     indicator_row->addWidget(u.period);
     indicator_row->addWidget(u.indicator_value, 1);
     left->addLayout(indicator_row);
-    u.orders = new QTableWidget(0, 6, market);
-    u.orders->setHorizontalHeaderLabels({"Order", "Side", "Quantity", "Status", "Protection", "Reason"});
+    u.orders = new QTableWidget(0, 7, market);
+    u.orders->setHorizontalHeaderLabels({"Order", "Side", "Quantity", "Status", "Protection", "Fill price", "Reason"});
     u.orders->setEditTriggers(QAbstractItemView::NoEditTriggers);
     u.orders->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     u.orders->horizontalHeader()->setStretchLastSection(true);
@@ -225,6 +226,11 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     form->addRow("Max pending", u.max_pending);
     form->addRow(u.realtime);
     right->addWidget(u.configuration);
+    auto *assumptions = new QLabel("Simulation assumes unlimited liquidity and full fills. "
+                                    "No exchange calendar. Stop at your session boundary. "
+                                    "Each Start creates a new account.", panel);
+    assumptions->setWordWrap(true);
+    right->addWidget(assumptions);
     u.start = new QPushButton("Start live paper session", panel);
     u.start->setObjectName("startLivePaper");
     right->addWidget(u.start);
@@ -236,20 +242,22 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     right->addWidget(u.paper_state);
     auto *account = new QGroupBox("PAPER ACCOUNT · USD", panel);
     auto *account_form = new QFormLayout(account);
-    const std::array<const char *, 12> labels{"Cash",
+    const std::array<const char *, 13> labels{"Cash",
                                               "Available cash",
                                               "Reserved cash",
                                               "Holdings (shares)",
+                                              "Avg cost incl. fees",
                                               "Reserved shares",
                                               "Equity",
                                               "Realized PnL",
                                               "Unrealized PnL",
                                               "Fees",
-                                              "Orders / fills",
+                                              "Orders / pending / fills",
                                               "Mark UTC",
                                               "Strategy bars"};
     for (std::size_t i = 0; i < labels.size(); ++i) {
         u.account[i] = new QLabel("—", account);
+        u.account[i]->setObjectName(QString::fromLatin1(labels[i]));
         u.account[i]->setWordWrap(true);
         account_form->addRow(labels[i], u.account[i]);
     }
@@ -452,7 +460,7 @@ void LiveTradingPage::poll() {
     u.demo->setEnabled(!busy && !gate_->busy() && !closing_);
     u.bidask->setEnabled(!busy);
     u.configuration->setEnabled(!running && !pending && !demo_);
-    u.start->setEnabled(busy && s.paper_ready && !running && !pending && !gate_->busy() && !demo_ &&
+    u.start->setEnabled(!closing_ && busy && s.paper_ready && !running && !pending && !gate_->busy() && !demo_ &&
                         u.realtime->isChecked());
     u.stop->setEnabled(busy && (running || pending));
     u.review->setEnabled(!gate_->busy() && !closing_);
@@ -466,7 +474,7 @@ void LiveTradingPage::poll() {
         : QString::fromStdString(s.state));
     if (!s.session.empty())
         u.source->setText(QString::fromStdString(s.symbol + " · " + s.entitlement + " · " + s.unit));
-    const auto now = s.synthetic ? s.logical_time : utcNow();
+    const auto now = s.synthetic ? s.logical_time : std::max(s.logical_time, utcNow());
     if (!s.last)
         u.trade->setText("Last trade: —");
     if (s.last) {
@@ -482,7 +490,9 @@ void LiveTradingPage::poll() {
     } else if (s.quote) {
         u.quote->setText(QString("Bid %1 / Ask %2 · %3")
                              .arg(price(s.quote->bid), price(s.quote->ask),
-                                  s.quote->source_time ? stamp(*s.quote->source_time)
+                                  s.quote->source_time ? stamp(*s.quote->source_time) +
+                                      QString(" · source age %1 ms").arg(std::chrono::duration_cast<
+                                          std::chrono::milliseconds>(now - *s.quote->source_time).count())
                                                        : "no source timestamp; observation only"));
     } else if (!s.session.empty())
         u.quote->setText("Bid/ask unavailable: paper Start waits for a fresh timestamped quote");
@@ -539,17 +549,21 @@ void LiveTradingPage::poll() {
         Quantity held = 0;
         for (const auto &p : a.positions)
             held += p.quantity;
-        const std::array<QString, 12> values{
+        // Paper accounts contain a single instrument. Round only the displayed average.
+        const auto average = held ? money(allocateAcquisitionCost(
+            a.positions.front().remaining_acquisition_cost, 1, held)) : QString("—");
+        const std::array<QString, 13> values{
             money(a.cash),
             money(checkedSubtract(a.cash, s.paper.reserved_cash)),
             money(s.paper.reserved_cash),
             QString::number(held),
+            average,
             QString::number(s.paper.reserved_shares),
             a.equity ? money(*a.equity) : "unpriced",
             money(a.realized_pnl),
             a.unrealized_pnl ? money(*a.unrealized_pnl) : "unpriced",
             money(a.total_fees),
-            QString("%1 / %2").arg(s.paper.orders).arg(s.paper.fills),
+            QString("%1 / %2 / %3").arg(s.paper.orders).arg(s.paper.pending).arg(s.paper.fills),
             s.paper.mark_time ? stamp(*s.paper.mark_time) +
                                     (now - *s.paper.mark_time > std::chrono::seconds(30) ? " / STALE" : "")
                               : "—",
@@ -565,13 +579,18 @@ void LiveTradingPage::poll() {
     u.orders->setRowCount(static_cast<int>(s.paper.recent_orders.size()));
     for (std::size_t n = 0; n < s.paper.recent_orders.size(); ++n) {
         const auto &p = s.paper.recent_orders[n];
-        const std::array<QString, 6> values{QString::number(p.order.id),
+        const auto &fills = s.paper.recent_executions;
+        const auto fill = std::find_if(fills.begin(), fills.end(), [&](const auto &e) {
+            return e.order_id == p.order.id;
+        });
+        const std::array<QString, 7> values{QString::number(p.order.id),
                                             p.order.request.side == Side::Buy ? "Buy" : "Sell",
                                             QString::number(p.order.request.quantity),
                                             orderStatus(p.order.status),
                                             price(p.protection),
+                                            fill == fills.end() ? "—" : price(fill->price),
                                             QString::fromStdString(p.order.reason)};
-        for (int col = 0; col < 6; ++col)
+        for (int col = 0; col < 7; ++col)
             u.orders->setItem(static_cast<int>(n), col, new QTableWidgetItem(values[col]));
     }
     emit statusChanged(
@@ -621,6 +640,11 @@ void LiveTradingPage::exportPerformance() {
     row("Local receipt/enqueue to audit enqueue", s.performance.receipt_to_commit);
     row("Decision to order transition", s.performance.decision_to_submit);
     row("Snapshot publication to GUI observation", ui_->gui_observation_age.summary());
+    if (s.performance.sampled_ns)
+        report += QString("\nWorker timing window ended %1 ms before snapshot publication.\n")
+                      .arg((s.published_ns - s.performance.sampled_ns) / 1e6);
+    else
+        report += "\nWorker timing window pending.\n";
     auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
                    .count();
