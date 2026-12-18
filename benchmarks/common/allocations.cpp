@@ -6,8 +6,8 @@
 // private allocator. Keep the unmodified control free of replacement operators.
 void *operator new(std::size_t n) {
     if (void *p = std::malloc(n ? n : 1)) {
-        ++r6::alloc.calls;
-        r6::alloc.bytes += n;
+        ++bench::alloc.calls;
+        bench::alloc.bytes += n;
         return p;
     }
     throw std::bad_alloc();

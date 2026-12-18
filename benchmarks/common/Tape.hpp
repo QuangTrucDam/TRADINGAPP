@@ -3,18 +3,22 @@
 #include "SessionArchive.hpp"
 #include <QJsonDocument>
 
-namespace r6 {
+namespace bench {
 using namespace trading_app_cli;
 using namespace trading_app_cli::live;
 using namespace std::chrono_literals;
 using Kind = Envelope::Kind;
-inline constexpr EventTime base = std::chrono::sys_days{std::chrono::year{2026}/11/2} + 9h + 59min;
+inline constexpr EventTime base = std::chrono::sys_days{std::chrono::year{2026} / 11 / 2} + 9h + 59min;
+inline BarEvent bar(unsigned index, std::int64_t units) {
+    const auto time = base + std::chrono::minutes(index);
+    return {{1, "AAPL"}, time, time + 60s, {units}, {units}, {units}, {units}, 1, index + 1};
+}
 inline SessionConfiguration script() {
     SessionConfiguration c;
     c.realtime_confirmed = true;
-    c.execution = {{1000},100};
+    c.execution = {{1000}, 100};
     c.order_timeout = 5s;
-    c.strategy = {StrategyKind::Scripted,"default",{{1,Side::Buy,10},{2,Side::Sell,10}}};
+    c.strategy = {StrategyKind::Scripted, "default", {{1, Side::Buy, 10}, {2, Side::Sell, 10}}};
     return c;
 }
 // Independent of wall pacing. The first four positions establish the account.
@@ -55,6 +59,38 @@ inline Envelope event(unsigned i, unsigned n, unsigned seed) {
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         e.text = std::string(R"({"type":"trade","data":[{"s":"AAPL","p":)") +
             (block ? "205" : "200") + ",\"v\":" + std::to_string(1 + x % 9) + ",\"t\":" + t + "}]}";
+    }
+    return e;
+}
+}
+
+namespace bench {
+// Exactly one dispatch per position, including the two repeats per complete minute.
+inline Envelope binanceEvent(unsigned i, unsigned n, unsigned seed) {
+    Envelope e;
+    e.sequence = i;
+    e.epoch = 1;
+    const unsigned block = i == 1 ? 0 : (i - 2) / 256;
+    const unsigned slot = i == 1 ? 0 : (i - 2) % 256;
+    const auto offset = i == 1 ? 0ms : 60s * (block + 1) +
+        (slot < 254 ? 4000ms + slot * 200ms : 62000ms + (slot - 254) * 10ms);
+    e.receipt_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(offset).count();
+    e.receipt_utc = base + offset;
+    if (i == 1) e.kind = Kind::Connected;
+    else if (i == n) e.kind = Kind::End;
+    else if (slot == 254) e.kind = Kind::Timer;
+    else if (slot % 4 == 3) {
+        const auto id = slot == 15 ? i - 4 : i;
+        e.text = R"({"s":"BTCUSDT","b":"99999","a":"100000","B":"1.)" +
+            std::to_string((id + seed) % 100 + 100) + R"(","A":"0.80","u":)" + std::to_string(id) + "}";
+    } else {
+        const auto id = slot == 9 ? i - 1 : i;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            e.receipt_utc.time_since_epoch()).count() - (slot == 9 ? 200 : 0);
+        const char *flags[] = {R"(,"m":true)", R"(,"m":false)", R"(,"m":null)", ""};
+        e.text = R"({"e":"trade","s":"BTCUSDT","p":"100000","q":"0.00100001","t":)" +
+            std::to_string(id) + R"(,"T":)" + std::to_string(ms) + R"(,"E":)" + std::to_string(ms + 1) +
+            flags[((id / 4) + seed) % 4] + "}";
     }
     return e;
 }

@@ -33,6 +33,11 @@ Thumbs.db
 # Local tasks, test sources, reports and dependency trees
 tasks/
 tests/
+!/tests/
+/tests/*
+!/tests/benchmarks/
+/tests/benchmarks/*
+!/tests/benchmarks/FixtureTests.cpp
 test_results/
 external/
 audit/
