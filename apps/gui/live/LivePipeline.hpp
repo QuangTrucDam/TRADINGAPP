@@ -22,6 +22,7 @@ class LivePipeline {
     bool finished() const { return network_done_ && processing_done_; }
     Snapshot snapshot(std::chrono::milliseconds age = defaultQuoteAge) const;
     void acknowledge(std::uint64_t through);
+    std::uint64_t setRollingPeriod(std::size_t);
     std::uint64_t setIndicatorPeriod(std::size_t);
     std::uint64_t startPaper(SessionConfiguration);
     std::uint64_t stopPaper();
@@ -55,6 +56,7 @@ class LivePipeline {
         ~ProducerExit() noexcept;
     };
     void publish(Snapshot);
+    DepthMailbox depth_;
     Configuration config_;
     StreamRunner stream_;
     DispatchHook beforeDispatch_;

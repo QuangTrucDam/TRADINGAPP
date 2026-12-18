@@ -29,6 +29,9 @@ LivePipeline::LivePipeline(Configuration c, StreamRunner stream, DispatchHook ho
       }),
       session_(QUuid::createUuid().toString(QUuid::WithoutBraces).toStdString()),
       origin_(std::chrono::steady_clock::now()) {
+    config_.depth.validate();
+    if (config_.depth.enabled && (config_.provider!=Provider::Binance || config_.synthetic))
+        throw std::invalid_argument("Depth requires Binance Spot");
     if (config_.provider == Provider::Binance && config_.symbol != "BTCUSDT")
         throw std::invalid_argument("Binance supports BTCUSDT in M3");
     if (config_.provider == Provider::Finnhub && config_.api_key.empty() && !config_.synthetic && !stream_)
@@ -71,6 +74,7 @@ Snapshot LivePipeline::snapshot(std::chrono::milliseconds age) const {
     const auto steady = std::chrono::steady_clock::now();
     const auto utc = std::max(copy.logical_time, utcNow());
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(steady - origin_).count();
+    if (failure_.failed() || failure_.stop) copy.depth.reset();
     copy.paper_ready = copy.paperReadyAt(age, utc, steady);
     copy.trade_status = !copy.channels.trade_ns ? ChannelStatus::Awaiting
         : copy.channels.tradeActive(utc, now)
@@ -124,6 +128,13 @@ std::uint64_t LivePipeline::setIndicatorPeriod(std::size_t p) {
     i.period = p;
     return command(std::move(i));
 }
+std::uint64_t LivePipeline::setRollingPeriod(std::size_t n) {
+    if (!n || n > 10000) throw std::invalid_argument("VWAP period outside 1..10000");
+    Input i;
+    i.kind = Input::Kind::Rolling;
+    i.period = n;
+    return command(std::move(i));
+}
 std::uint64_t LivePipeline::startPaper(SessionConfiguration c) {
     validateSession(c);
     Input i;
@@ -171,7 +182,7 @@ void LivePipeline::network() noexcept {
             }
             input_.close();
         } else
-            runProviderStream(config_, input_, failure_.stop, overflow_, origin_, {}, nullptr, &failure_, &verified_epoch_);
+            runProviderStream(config_, input_, failure_.stop, overflow_, origin_, {}, nullptr, &failure_, &verified_epoch_, &depth_);
     } catch (const std::bad_alloc &) {
         failure_.report(FailureCause::Resource);
     } catch (...) {
@@ -252,7 +263,7 @@ void LivePipeline::runProcessor() {
     s.synthetic = config_.synthetic;
     s.state = "Connecting";
     s.recording = (std::filesystem::path(config_.recording_directory) / (session_ + ".jsonl")).string();
-    LiveProcessor processor(config_.symbol, config_.provider);
+    LiveProcessor processor(config_.symbol, config_.provider, PaperPolicy::R5, MarketPolicy::E2, config_.depth);
     TimingReporter reporter;
     auto &[queue_wait, core, receipt_commit, decision_submit] = reporter.samples;
     bool ended = false;
@@ -287,8 +298,13 @@ void LivePipeline::runProcessor() {
         s.gaps = p.gaps;
         s.reconnects = p.reconnects;
         s.last = p.last;
+        s.tape = p.tape;
+        s.trade_conflicts = p.trade_conflicts;
         s.forming = p.forming;
+        processor.projectEarlier(s.earlier_pending);
         s.bars = p.bars;
+        s.analytics = p.analytics;
+        s.depth = p.depth;
         s.sma = p.sma;
         s.ema = p.ema;
         s.rsi = p.rsi;
@@ -343,6 +359,7 @@ void LivePipeline::runProcessor() {
                                {"symbol", QString::fromStdString(config_.symbol)},
                                {"provider", config_.provider == Provider::Binance ? "binance" : "finnhub"},
                                {"bidask_enabled", config_.bidask_enabled},
+                               {"depth_limit", config_.depth.enabled ? config_.depth.limit : 0},
                                {"source_mode", config_.synthetic ? "synthetic_demo"
                                                : stream_         ? "injected_fixture"
                                                                  : "provider_stream"},
@@ -369,6 +386,14 @@ void LivePipeline::runProcessor() {
             const auto before = std::chrono::steady_clock::now();
             const auto result = processor.apply(i);
             const auto &state = processor.state();
+            if (config_.depth.enabled) {
+                depth_.set(processor.pendingDepth());
+                // Withdraw a published projection immediately on loss of eligibility.
+                if (!state.depth->valid(i.clock_ns)) {
+                    std::lock_guard lock(mutex_);
+                    if (snapshot_.depth && !snapshot_.depth->bids.empty()) snapshot_.depth.reset();
+                }
+            }
             if (state.connected && state.channels.stable(config_.provider, i.time, i.clock_ns) &&
                 verified_epoch_.load() != state.quote_quality.epoch)
                 verified_epoch_.store(state.quote_quality.epoch);
@@ -454,9 +479,23 @@ void LivePipeline::runProcessor() {
                 if (i.kind == Input::Kind::End)
                     ended = true;
                 apply(i);
+            } else if (e.kind==Envelope::Kind::DepthReply) {
+                auto i=normalized(Input::Kind::Depth,e);
+                i.depth=std::make_shared<DepthEvent>(decodeDepth(e.text,e.request,e.http,e.retry_seconds));
+                apply(std::move(i));
             } else if (e.kind == Envelope::Kind::Raw) {
                 ++s.received;
                 auto decoded = decode(config_.provider, config_.symbol, e.text, e.receipt_utc);
+                if (config_.depth.enabled && (decoded.depth || (!decoded.reasons.empty() &&
+                    (decoded.reasons.front()=="malformed JSON" || decoded.reasons.front()=="unexpected Binance event")))) {
+                    auto i=normalized(Input::Kind::Depth,e);
+                    if (!decoded.depth) decoded.depth.emplace().kind=DepthKind::Malformed;
+                    auto &event=*decoded.depth;
+                    event.bytes=e.text.size();
+                    event.request={e.epoch,processor.state().depth->status.generation};
+                    i.depth=std::make_shared<DepthEvent>(std::move(event));
+                    apply(std::move(i));
+                }
                 if (decoded.acknowledgement)
                     apply(normalized(Input::Kind::Subscribed, e));
                 if (decoded.heartbeat)

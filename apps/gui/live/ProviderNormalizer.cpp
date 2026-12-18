@@ -57,9 +57,21 @@ std::int64_t numberAtoms(QJsonValue v, int places) {
         throw std::invalid_argument("unsupported precision");
     return static_cast<std::int64_t>(rounded);
 }
+DisplaySize displaySize(const QJsonValue &field) {
+    if (field.isUndefined()) return DisplaySize::missing();
+    if (!field.isString()) return DisplaySize::invalid();
+    try {
+        return DisplaySize::fromAtoms(decimalAtoms(field.toString(), 8));
+    } catch (const std::invalid_argument &) {
+        return DisplaySize::invalid();
+    } catch (const std::overflow_error &) {
+        return DisplaySize::invalid();
+    }
+}
+
 Trade parse(const QJsonObject &o, Provider provider, const std::string &symbol, EventTime receipt) {
     const bool binance = provider == Provider::Binance;
-    if (o.value(binance ? "s" : "s").toString().toStdString() != symbol)
+    if (o.value("s").toString().toStdString() != symbol)
         throw std::invalid_argument("unexpected symbol");
     auto ms = integer(o.value(binance ? "T" : "t"));
     // Millisecond UTC timestamps supported by sys_time<nanoseconds>.
@@ -75,8 +87,16 @@ Trade parse(const QJsonObject &o, Provider provider, const std::string &symbol, 
         throw std::invalid_argument("non-positive trade price");
     if (t.quantity_atoms <= 0)
         throw std::invalid_argument("non-positive quantity or price-only update");
-    if (binance)
+    if (binance) {
         t.id = static_cast<std::uint64_t>(integer(o.value("t")));
+        const auto m = o.value("m");
+        t.buyer = m.isUndefined() ? BuyerEvidence::Missing
+                : !m.isBool() ? BuyerEvidence::Invalid
+                : m.toBool() ? BuyerEvidence::Maker : BuyerEvidence::Taker;
+        const auto event = o.value("E").toInteger(-1);
+        if (event > 0 && event <= 9'000'000'000'000LL)
+            t.event_time = EventTime{std::chrono::milliseconds(event)};
+    }
     return t;
 }
 } // namespace
@@ -88,7 +108,19 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
         r.reasons.push_back("malformed JSON");
         return r;
     }
-    auto o = doc.object();
+    const auto o = doc.object();
+    if (provider==Provider::Binance) {
+        if (o.value(QLatin1StringView("e")).toString() == QStringLiteral("depthUpdate") ||
+            o.contains(QLatin1StringView("U")) || o.value(QLatin1StringView("b")).isArray() ||
+            o.value(QLatin1StringView("a")).isArray()) {
+            r.depth=decodeDepth(raw);
+            return r;
+        }
+        if (o.value(QLatin1StringView("id")).toInteger() == 2) {
+            r.depth.emplace().kind=o["result"].isNull() && !o.contains("code") ? DepthKind::Ack : DepthKind::Denied;
+            return r;
+        }
+    }
     const auto type = o.value("type").toString();
     if (type == "quote_unavailable") {
         r.quote_unavailable = true;
@@ -103,6 +135,8 @@ DecodeResult decode(Provider provider, const std::string &symbol, const std::str
             if (o.value("s").toString().toStdString() != symbol)
                 throw std::invalid_argument("unexpected quote instrument");
             if (provider == Provider::Binance) {
+                q.bid_size = displaySize(o.value("B"));
+                q.ask_size = displaySize(o.value("A"));
                 q.bid = {decimalAtoms(o.value("b").toString(), 4)};
                 q.ask = {decimalAtoms(o.value("a").toString(), 4)};
                 q.update_id = integer(o.value("u"));

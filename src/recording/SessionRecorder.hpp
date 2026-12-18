@@ -16,6 +16,7 @@ enum class RecordType { Metadata, Step, Complete, Failed };
 struct Record {
     QByteArray body;
     RecordType type{};
+    std::size_t queueBytes() const { return std::size_t(body.size()); }
 };
 class SessionRecorder {
   public:

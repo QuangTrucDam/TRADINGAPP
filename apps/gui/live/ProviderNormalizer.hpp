@@ -2,7 +2,9 @@
 #include "marketdata/live/LiveTypes.hpp"
 #include <QString>
 namespace trading_app_cli::live {
+DepthEvent decodeDepth(const std::string &, DepthRequest = {}, int http = 0, int retry = 0);
 struct DecodeResult {
+    std::optional<DepthEvent> depth;
     std::vector<Trade> trades;
     std::vector<LiveQuote> quotes;
     bool quote_unavailable{};

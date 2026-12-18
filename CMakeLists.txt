@@ -102,11 +102,12 @@ if(TRADING_BUILD_LIVE)
     endforeach()
     add_library(trading_live_core
         src/live/LiveSession.cpp src/live/LiveProcessor.cpp src/live/SyntheticSession.cpp
-        src/marketdata/live/LiveBarBuilder.cpp src/marketdata/live/LiveConfiguration.cpp)
+        src/marketdata/live/LiveBarBuilder.cpp src/marketdata/live/Microstructure.cpp
+        src/marketdata/live/DepthAnalytics.cpp src/marketdata/live/DepthBook.cpp src/marketdata/live/DepthSync.cpp src/marketdata/live/LiveConfiguration.cpp)
     target_link_libraries(trading_live_core PUBLIC trading_core)
     enable_warnings(trading_live_core)
     add_library(live_market_data
-        apps/gui/live/ProviderNormalizer.cpp 
+        apps/gui/live/ProviderNormalizer.cpp apps/gui/live/DepthDecoder.cpp
         apps/gui/live/ProviderStreamClient.cpp
         apps/gui/live/LivePipeline.cpp 
         apps/gui/live/SessionArchive.cpp

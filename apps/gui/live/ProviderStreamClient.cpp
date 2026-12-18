@@ -43,7 +43,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                        std::atomic<bool> &overflow, std::chrono::steady_clock::time_point origin,
                        const std::string &loopback_test_endpoint, const ProviderFixture *fixture,
                        FailureState *failure,
-                       const std::atomic<std::uint64_t> *verified_epoch) {
+                       const std::atomic<std::uint64_t> *verified_epoch, DepthMailbox *depth) {
     QUrl test_url(QString::fromStdString(loopback_test_endpoint));
     if (!loopback_test_endpoint.empty() &&
         (test_url.scheme() != "ws" || test_url.host() != "127.0.0.1" || !test_url.userInfo().isEmpty()))
@@ -53,6 +53,11 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
         (local && config.provider == Provider::Finnhub &&
          (!fixture || fixture->http_port <= 0 || fixture->http_port > 65535 || !config.api_key.empty())))
         throw std::invalid_argument("Finnhub fixtures require loopback HTTP and empty credentials");
+
+    config.depth.validate();
+    if (config.depth.enabled && (!depth || config.provider!=Provider::Binance || config.symbol!="BTCUSDT" ||
+        (local && (!fixture || fixture->http_port<=0 || fixture->http_port>65535))))
+        throw std::invalid_argument("Invalid depth transport");
 
     using Clock = std::chrono::steady_clock;
     const auto stream_symbol = QString::fromStdString(config.symbol).toLower();
@@ -65,12 +70,16 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
         Clock::time_point steady{Clock::now()};
         EventTime utc{utcNow()};
     };
-    auto send = [&](Envelope::Kind kind, std::string text = {}, Receipt receipt = {}) {
+    auto send = [&](Envelope::Kind kind, std::string text = {}, Receipt receipt = {},
+                    DepthRequest identity = {}, int status = 0, int retry_after = 0) {
         Envelope e{
             ++sequence,
             std::chrono::duration_cast<std::chrono::nanoseconds>(receipt.steady - origin).count(),
             receipt.utc, kind, std::move(text)};
         e.epoch = epoch;
+        e.request = identity;
+        e.http = status;
+        e.retry_seconds = retry_after;
         e.enqueued_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - origin)
                 .count();
@@ -90,11 +99,13 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
         // An attempt owns its senders. Even queued work cannot cross into the next attempt.
         QNetworkAccessManager rest;
         QWebSocket socket;
-        socket.setMaxAllowedIncomingMessageSize(64 * 1024);
-        socket.setMaxAllowedIncomingFrameSize(64 * 1024);
+        auto maximum=config.depth.enabled ? DepthSync::maxPayload : 64*1024;
+        socket.setMaxAllowedIncomingMessageSize(maximum);
+        socket.setMaxAllowedIncomingFrameSize(maximum);
         QTimer clock, retry, bidask;
         retry.setSingleShot(true);
-        QPointer<QNetworkReply> reference, quote;
+        QPointer<QNetworkReply> reference, quote, snapshot;
+        DepthRequest sent;
         const auto opened = Clock::now();
         bool waiting_pong = false, recovering = false, reopen = false;
         std::exception_ptr error;
@@ -158,7 +169,7 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
         }
         auto cancel = [&] {
             bidask.stop();
-            for (auto *pending : {&reference, &quote}) {
+            for (auto *pending : {&reference, &quote, &snapshot}) {
                 if (*pending) {
                     auto *reply = pending->data();
                     pending->clear();
@@ -202,6 +213,8 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                     subscription = {{"type", "subscribe"}, {"symbol", QString::fromStdString(config.symbol)}};
                 socket.sendTextMessage(
                     QString::fromUtf8(QJsonDocument(subscription).toJson(QJsonDocument::Compact)));
+                if (config.depth.enabled)
+                    socket.sendTextMessage(QStringLiteral(R"({"method":"SUBSCRIBE","params":["btcusdt@depth@100ms"],"id":2})"));
                 if (fixture && fixture->subscribed)
                     fixture->subscribed();
                 if (stop || recovering)
@@ -289,6 +302,43 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                 &socket, qOverload<QAbstractSocket::SocketError>(&QWebSocket::error), &callbacks,
 #endif
                 [&](QAbstractSocket::SocketError code) noexcept { dispatch([&] { onSocketError(code); }); });
+            auto pollDepth = [&] {
+                const auto wanted=depth->get();
+                if (wanted==sent) return;
+                if (auto *old=snapshot.data()) {
+                    snapshot.clear();
+                    old->abort();
+                    old->deleteLater();
+                }
+                sent=wanted;
+                if (!sent.id || sent.epoch!=epoch) return;
+                QUrl target(local ? QString("http://127.0.0.1:%1").arg(fixture->http_port)
+                                  : QStringLiteral("https://api.binance.com"));
+                target.setPath("/api/v3/depth");
+                target.setQuery(QString("symbol=BTCUSDT&limit=%1").arg(sent.limit));
+                QNetworkRequest req(target);
+                req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
+                req.setTransferTimeout(5000);
+                auto *reply=rest.get(req);
+                snapshot=reply;
+                reply->setReadBufferSize(DepthSync::maxSnapshot+1);
+                QObject::connect(reply,&QNetworkReply::readyRead,&callbacks,guarded([&,reply] {
+                    if (snapshot==reply && reply->bytesAvailable()>qint64(DepthSync::maxSnapshot))
+                        reply->abort();
+                }));
+                QObject::connect(reply,&QNetworkReply::finished,&callbacks,guarded([&,reply,key=sent] {
+                    if (snapshot!=reply) return;
+                    snapshot.clear();
+                    reply->deleteLater();
+                    if (key!=depth->get() || socket.state()!=QAbstractSocket::ConnectedState) return;
+                    const Receipt receipt;
+                    int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    if (reply->error()!=QNetworkReply::NoError && status==200) status=0;
+                    auto seconds=reply->rawHeader("Retry-After").toULongLong();
+                    send(Envelope::Kind::DepthReply,status==200 ? reply->readAll().toStdString() : "",
+                         receipt,key,status,int(std::min<qulonglong>(seconds,INT_MAX)));
+                }));
+            };
             QObject::connect(&clock, &QTimer::timeout, &callbacks, guarded([&] {
                 auto now = std::chrono::steady_clock::now();
                 if (socket.state() != QAbstractSocket::ConnectedState &&
@@ -306,6 +356,8 @@ void runProviderStream(const Configuration &config, LiveEventQueue<Envelope> &qu
                     last_ping = now;
                     socket.ping("health");
                 }
+                if (config.depth.enabled && socket.state()==QAbstractSocket::ConnectedState)
+                    pollDepth();
                 if (!recovering && !stop)
                     send(Envelope::Kind::Timer);
             }));

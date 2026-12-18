@@ -4,10 +4,66 @@
 namespace trading_app_cli::live {
 LiveProcessor::LiveProcessor(std::string symbol)
     : LiveProcessor(symbol, symbol == "BTCUSDT" ? Provider::Binance : Provider::Finnhub) {}
-LiveProcessor::LiveProcessor(std::string symbol, Provider provider, PaperPolicy policy)
-    : symbol_(std::move(symbol)), provider_(provider), policy_(policy) {}
+LiveProcessor::LiveProcessor(std::string symbol, Provider provider, PaperPolicy policy, MarketPolicy market, DepthConfig depth)
+    : symbol_(std::move(symbol)), provider_(provider), policy_(policy), market_(market),
+      builder_(std::chrono::seconds(2), market != MarketPolicy::R3D, market == MarketPolicy::E2) {
+    depth.validate();
+    if (depth.enabled) {
+        if (market!=MarketPolicy::E2 || provider!=Provider::Binance || symbol_!="BTCUSDT")
+            throw std::invalid_argument("Depth requires Binance BTCUSDT and E2");
+        sync_.emplace(depth.limit);
+        state_.depth=std::make_shared<DepthView>();
+    }
+    if (market == MarketPolicy::E2) {
+        state_.analytics.emplace();
+        state_.analytics->intervals.reserve(120);
+    }
+}
+
+namespace {
+// Equality of IDs alone suppresses repeats. Three dedicated bits preserve
+// buyer evidence exactly, the remaining bits diagnose other payload changes.
+std::uint64_t signature(const Trade &t) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t x) {
+        h = (h ^ x) * 1099511628211ULL;
+        h ^= h >> 32;
+    };
+    mix(t.time.time_since_epoch().count());
+    mix(t.price.units);
+    mix(t.quantity_atoms);
+    mix(t.event_time.value_or(EventTime{}).time_since_epoch().count());
+    return (h << 3) | static_cast<std::uint8_t>(t.buyer);
+}
+}
+
+bool LiveProcessor::admit(const Trade &t, std::uint64_t sequence) {
+    if (!t.id) return builder_.add(t, sequence);
+    if (id_order_.size() >= 4000000 && !builder_.sealed(id_order_.front().second))
+        throw std::runtime_error("Trade identity window exceeded");
+    const auto it = ids_.emplace(*t.id, signature(t)).first;
+    try {
+        id_order_.emplace_back(*t.id, t.time);
+        const bool admitted = builder_.add(t, sequence);
+        // Only retire identities after a successful update, never from an open minute.
+        while (id_order_.size() > 65536 && builder_.sealed(id_order_.front().second)) {
+            ids_.erase(id_order_.front().first);
+            id_order_.pop_front();
+        }
+        return admitted;
+    } catch (...) {
+        if (!id_order_.empty() && id_order_.back().first == *t.id)
+            id_order_.pop_back();
+        ids_.erase(it);
+        throw;
+    }
+}
 void LiveProcessor::abortSession() {
+    state_.depth.reset();
+    state_.checkpoint.reset();
+    if (sync_) sync_->disconnect();
     state_.failed = true;
+    if (state_.analytics) state_.analytics->book.interrupt(BookStatus::Disconnected);
     state_.connected = state_.subscribed = false;
     if (session_) {
         session_->stop("processing failure", true);
@@ -16,7 +72,15 @@ void LiveProcessor::abortSession() {
 }
 void LiveProcessor::invalidate(EventTime now) {
     builder_.invalidate(now);
+    if (auto &a = state_.analytics) {
+        trades_.reset();
+        a->trades = trades_.totals();
+        a->last_signed.reset();
+        a->book.interrupt(state_.connected ? BookStatus::Waiting : BookStatus::Disconnected);
+        state_.pending = {};
+    }
     state_.bars.clear();
+    state_.tape.clear();
     ++state_.indicator_resets;
     indicators_ = IndicatorSeries(state_.indicator_period);
     state_.forming.reset();
@@ -37,6 +101,10 @@ void LiveProcessor::collect(ProcessingResult &out) {
     state_.watermark = builder_.watermark();
     state_.sealed_through = builder_.sealedThrough();
     state_.forming = builder_.forming();
+    if (state_.analytics) {
+        builder_.inspect(state_.pending);
+        state_.analytics->trades = trades_.totals();
+    }
     state_.late = builder_.late();
     state_.sma = indicators_.sma;
     state_.ema = indicators_.ema;
@@ -68,9 +136,79 @@ EventTime LiveProcessor::eventFrontier(const Input &in) const {
         return in.time;
     return *receipt_origin_ + std::chrono::nanoseconds(in.receipt_ns);
 }
+void LiveProcessor::updateBook(const Input &in, ProcessingResult &out) {
+    using namespace std::chrono;
+    auto &a = *state_.analytics;
+    auto &book = a.book;
+    // Dispatch time gates eligibility. Only ordered producer observations
+    // can advance the receipt timeline (commands can overtake queued data).
+    bool expire = false;
+    if (book.point.prices && state_.quote) {
+        const auto &q = *state_.quote;
+        if (nanoseconds(in.clock_ns - q.receipt_ns) > defaultQuoteAge ||
+            (q.source_time && in.time - *q.source_time > defaultQuoteAge)) {
+            expire = true;
+            // Do not retroactively mark a completed minute partial when
+            // the prior quote was still fresh through its right boundary.
+            const auto minuteEnd = book.point.interval.start + minutes(1);
+            if (minuteEnd - book.point.observed > defaultQuoteAge ||
+                (q.source_time && minuteEnd - *q.source_time > defaultQuoteAge)) {
+                book.interrupt(BookStatus::Stale);
+                expire = false;
+            }
+        }
+    }
+    if (!in.command_id && state_.connected && !state_.channels.clock_fault && book.started) {
+        if (auto closed = book.advance(eventFrontier(in))) {
+            if (a.intervals.size() == 120) a.intervals.erase(a.intervals.begin());
+            a.intervals.push_back(*closed);
+            out.closed_interval = closed;
+        }
+    }
+    if (expire) book.interrupt(BookStatus::Stale);
+}
+
+void LiveProcessor::updateDepth(const Input &in) {
+    using K=Input::Kind;
+    auto &sync=*sync_;
+    const auto prior=sync.status();
+    const auto now=in.clock_ns;
+    state_.checkpoint.reset();
+    const bool stop=in.discarded_batch || in.kind==K::End || in.kind==K::Gap || in.kind==K::Failure || state_.channels.clock_fault;
+    if (stop) sync.disconnect();
+    else if (in.kind==K::Connected) sync.connect(state_.quote_quality.epoch,now);
+    else {
+        sync.tick(now);
+        if (in.kind==K::Depth)
+            sync.receive(in.depth,in.receipt_ns,now,[&](const DepthEvent &e){return depth_.apply(e);});
+    }
+    const auto &s=sync.status();
+    const bool changed=s.local!=prior.local || s.generation!=prior.generation;
+    const bool checkpoint=(stop && prior.local) ||
+        (changed && s.phase==DepthPhase::Live && ++revisions_%256==0 &&
+         in.depth && in.depth->kind==DepthKind::Delta);
+    if (checkpoint) {
+        auto proof=std::make_shared<DepthCheckpoint>();
+        for (bool bid:{true,false}) {
+            auto &rows=bid ? proof->bids : proof->asks;
+            rows.reserve(depth_.levels(bid).size());
+            for (auto [p,q]:depth_.levels(bid)) rows.push_back({{p},q});
+        }
+        state_.checkpoint=std::move(proof);
+    }
+    if (stop || s.phase==DepthPhase::Recovering || s.phase==DepthPhase::Failed ||
+        in.kind==K::Connected) depth_=DepthBook{};
+    if (in.kind==K::Depth || changed || prior.phase!=s.phase || stop ||
+        (state_.depth && !state_.depth->bids.empty() && !s.fresh(now)))
+        state_.depth=std::make_shared<DepthView>(project(depth_,s,100,now));
+}
+
 ProcessingResult LiveProcessor::apply(const Input &in) {
     if (in.sequence != state_.processed + 1 || in.clock_ns < state_.clock_ns || in.time < state_.now)
         throw std::invalid_argument("Non-monotonic processing position/clock");
+    if ((in.kind==Input::Kind::Depth)!=bool(in.depth) ||
+        (in.depth && (!sync_ || in.depth->request.epoch!=in.epoch)))
+        throw std::invalid_argument("Invalid depth input");
     state_.processed = in.sequence;
     state_.clock_ns = in.clock_ns;
     state_.now = in.time;
@@ -100,8 +238,15 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         out.quality = "obsolete_epoch";
         return out;
     }
+    if (in.depth && (in.depth->request.generation!=sync_->status().generation ||
+        (in.depth->request.id && in.depth->request!=pendingDepth()))) {
+        out.quality="obsolete_depth";
+        state_.checkpoint.reset();
+        return out;
+    }
     if (!channels.clock_fault && !checkClocks(in)) {
         channels.clock_fault = true;
+        if (sync_) updateDepth(in);
         state_.error = "UTC clock discontinuity; restart feed";
         state_.feed_state = "Clock fault";
         state_.subscribed = false;
@@ -110,7 +255,8 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
             session_->stop(state_.error, true);
     }
     if (channels.clock_fault && in.kind != Input::Kind::End && in.kind != Input::Kind::Failure &&
-        in.kind != Input::Kind::Stop && in.kind != Input::Kind::Start && in.kind != Input::Kind::Indicator) {
+        in.kind != Input::Kind::Stop && in.kind != Input::Kind::Start && in.kind != Input::Kind::Indicator &&
+        in.kind != Input::Kind::Rolling) {
         out.quality = "clock_discontinuity";
         ++state_.rejected;
         collect(out);
@@ -118,7 +264,10 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
     }
     if (session_)
         session_->setTradeActive(channels.tradeActive(in.time, in.clock_ns));
+    if (state_.analytics) updateBook(in,out);
     switch (in.kind) {
+    case Input::Kind::Depth:
+        break;
     case Input::Kind::Connected:
         if (quality.epoch)
             ++state_.reconnects;
@@ -171,27 +320,22 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
             out.quality = "invalid_trade";
             break;
         }
-        if (t.id && ids_.contains(*t.id)) {
-            ++state_.duplicates;
-            out.quality = "duplicate";
-            break;
-        }
         if (t.id) {
-            ids_.insert(*t.id);
-            id_order_.emplace_back(*t.id, t.time);
-            // Do not evict an ID that can still contribute to an open bar.
-            while (id_order_.size() > 65536 && builder_.sealed(id_order_.front().second)) {
-                ids_.erase(id_order_.front().first);
-                id_order_.pop_front();
+            if (const auto prior = ids_.find(*t.id); prior != ids_.end()) {
+                ++state_.duplicates;
+                const bool conflict = market_ != MarketPolicy::R3D && prior->second != signature(t);
+                if (conflict) ++state_.trade_conflicts;
+                out.quality = conflict ? "conflicting_trade" : "duplicate";
+                break;
             }
-            if (id_order_.size() > 4000000)
-                throw std::runtime_error("Trade identity window exceeded");
         }
-        const bool admitted = builder_.add(t, in.sequence);
+        const bool admitted = admit(t, in.sequence);
+        if (admitted && state_.analytics) state_.analytics->last_signed = signedVolume(t);
         out.quality = admitted ? "accepted" : "late_or_partial_start";
         // A startup print can evidence the feed, but a sealed late print cannot mark.
         if (!admitted && builder_.sealed(t.time))
             break;
+        state_.tape.push(t);
         if (!channels.trade_time || t.time >= *channels.trade_time) {
             if (!channels.first_trade_ns)
                 channels.first_trade_ns = in.receipt_ns;
@@ -230,6 +374,18 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
             out.quality = "out_of_order_quote";
             break;
         }
+        if (state_.analytics) {
+            auto &book = state_.analytics->book;
+            const auto receipt = eventFrontier(in);
+            if (!book.started) book.advance(receipt);
+            if (decision != QuoteDecision::Accept)
+                book.interrupt(BookStatus::Invalid);
+            else if (std::chrono::nanoseconds(in.clock_ns - q.receipt_ns) > defaultQuoteAge ||
+                     (q.source_time && in.time - *q.source_time > defaultQuoteAge))
+                book.interrupt(BookStatus::Stale);
+            else
+                book.observe(q, receipt);
+        }
         if (decision != QuoteDecision::Accept) {
             ++state_.rejected;
             if (decision == QuoteDecision::Conflict) {
@@ -266,9 +422,12 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
     case Input::Kind::Timer:
         if (session_)
             session_->onTimer(in.time, in.clock_ns, in.sequence);
-        if (state_.connected)
-            for (auto bar : builder_.advance(eventFrontier(in))) {
-                out.bars.push_back(bar);
+        if (state_.connected) {
+            // Reserve history before sealing. Transfer the complete batch without copying it.
+            if (state_.forming && state_.bars.capacity() < state_.bars.size() + 4)
+                state_.bars.reserve(std::max(state_.bars.size() + 4, state_.bars.size() * 2));
+            out.bars = builder_.advance(eventFrontier(in), state_.analytics ? &trades_ : nullptr);
+            for (const auto &bar : out.bars) {
                 state_.bars.push_back(bar);
                 if (state_.bars.size() > 2000)
                     state_.bars.erase(state_.bars.begin());
@@ -284,6 +443,7 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
                     }
                 }
             }
+        }
         break;
     case Input::Kind::Reject:
         ++state_.rejected;
@@ -340,6 +500,10 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         if (session_)
             session_->stop(in.reason.empty() ? "user stop" : in.reason);
         break;
+    case Input::Kind::Rolling:
+        if (!state_.analytics) throw std::invalid_argument("Rolling command requires E2");
+        trades_.configure(in.period);
+        break;
     case Input::Kind::Indicator:
         // The chart is a truncated view. Recursive seeds cannot be recovered from it.
         if (state_.indicator_period != in.period) {
@@ -359,6 +523,7 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         state_.subscribed = false;
         break;
     case Input::Kind::End:
+        if (state_.analytics) state_.analytics->book.interrupt(BookStatus::Disconnected);
         if (session_)
             session_->stop(in.reason.empty() ? "feed disconnected" : in.reason);
         state_.connected = false;
@@ -366,6 +531,15 @@ ProcessingResult LiveProcessor::apply(const Input &in) {
         if (!state_.failed)
             state_.feed_state = "Disconnected";
         break;
+    }
+    if (sync_) {
+        try {
+            updateDepth(in);
+        } catch (...) {
+            state_.depth.reset();
+            sync_->disconnect();
+            throw;
+        }
     }
     collect(out);
     if (in.kind == Input::Kind::End || in.kind == Input::Kind::Failure)

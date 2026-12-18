@@ -75,8 +75,10 @@ QuoteDecision classifyQuote(const LiveQuote &q, const std::optional<LiveQuote> &
         return QuoteDecision::Outdated;
     if (order > 0)
         return QuoteDecision::Accept;
-    return q.bid == previous->bid && q.ask == previous->ask ? QuoteDecision::Duplicate
-                                                           : QuoteDecision::Conflict;
+    const bool sameSizes = !bookTicker ||
+        (q.bid_size == previous->bid_size && q.ask_size == previous->ask_size);
+    return sameSizes && q.bid == previous->bid && q.ask == previous->ask
+        ? QuoteDecision::Duplicate : QuoteDecision::Conflict;
 }
 bool freshQuote(const LiveQuote &q, EventTime now, std::int64_t ns, std::chrono::milliseconds age) {
     using namespace std::chrono;

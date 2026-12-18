@@ -123,7 +123,20 @@ class Reader {
     }
     void step(const QJsonObject &body) {
         const auto wire = body["input"].toObject();
+        const bool enriched = !legacy && a.metadata["policies"].toObject()["market_data"] == "E1";
+        if (!enriched) {
+            const auto t = wire["trade"].toObject(), q = wire["quote"].toObject();
+            check(!t.contains("buyer") && !t.contains("event_ns") && !q.contains("bid_atoms") &&
+                  !q.contains("ask_atoms"), "Unexpected E1 fields");
+        }
         const auto i = inputFromJson(wire);
+        if (i.depth)
+            check(!legacy && a.metadata.contains("depth_limit") && !i.quote && !i.trade &&
+                  !i.configuration && (!i.depth->request.id ||
+                  i.depth->request.limit==a.metadata["depth_limit"].toInt()),"Invalid depth evidence");
+        if (i.kind == Input::Kind::Rolling)
+            check(!legacy && a.metadata["policies"].toObject()["analytics"] == "E2-1" &&
+                  i.period >= 1 && i.period <= 10000, "Invalid rolling VWAP command");
         check(i.sequence == cursor.steps + 1 && body["output"].isObject() && body["commit"].isObject(),
               "Missing dispatch, output or state");
         // Guard historical inputs before chrono operations that round up to a minute.
@@ -134,11 +147,11 @@ class Reader {
               (!i.receipt_utc || i.receipt_utc->time_since_epoch().count() <= latest),
               "Unsupported clock range");
         if (!legacy) {
-            check(!ended && inputJson(i) == wire && (!body.contains("processing_ns") ||
+            check(!ended && inputJson(i, enriched ? MarketPolicy::E1 : MarketPolicy::R3D) == wire && (!body.contains("processing_ns") ||
                   count(body["processing_ns"]) <= INT64_MAX), "Invalid or incomplete input evidence");
             if (i.command_id) {
                 check(i.command_id == ++command && (i.kind == Input::Kind::Start || i.kind == Input::Kind::Stop ||
-                      i.kind == Input::Kind::Indicator), "Command sequence mismatch");
+                      i.kind == Input::Kind::Indicator || i.kind == Input::Kind::Rolling), "Command sequence mismatch");
             }
             ended = i.kind == Input::Kind::End;
         }

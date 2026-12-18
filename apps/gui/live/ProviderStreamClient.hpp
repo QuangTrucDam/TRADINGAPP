@@ -32,5 +32,6 @@ void runProviderStream(const Configuration &, LiveEventQueue<Envelope> &, std::a
                        std::atomic<bool> &overflow, std::chrono::steady_clock::time_point origin,
                        const std::string &loopback_test_endpoint = {},
                        const ProviderFixture *fixture = nullptr, FailureState *failure = nullptr,
-                       const std::atomic<std::uint64_t> *verified_epoch = nullptr);
+                       const std::atomic<std::uint64_t> *verified_epoch = nullptr,
+                       DepthMailbox *depth = nullptr);
 } // namespace trading_app_cli::live

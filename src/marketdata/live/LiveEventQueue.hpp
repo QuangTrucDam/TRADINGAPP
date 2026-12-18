@@ -23,6 +23,16 @@ template <class T> class LiveEventQueue {
             if (count >= capacity_)
                 return reject(true);
         } while (!count_.compare_exchange_weak(count, count + 1));
+        auto bytes=weight(item);
+        if (bytes>byteLimit) {
+            --count_;
+            return reject(true);
+        }
+        if (bytes && bytes_.fetch_add(bytes)>byteLimit-bytes) {
+            bytes_-=bytes;
+            --count_;
+            return reject(true);
+        }
         auto high = high_.load();
         while (high < count + 1 && !high_.compare_exchange_weak(high, count + 1)) {
         }
@@ -32,10 +42,12 @@ template <class T> class LiveEventQueue {
                 return true;
             }
         } catch (...) {
+            if (bytes) bytes_-=bytes;
             --count_;
             reject(false);
             throw;
         }
+        if (bytes) bytes_-=bytes;
         --count_;
         return reject(false);
     }
@@ -48,6 +60,7 @@ template <class T> class LiveEventQueue {
             return false;
         }
         --count_;
+        if (auto bytes=weight(*value)) bytes_-=bytes;
         item = std::move(*value);
         return true;
     }
@@ -67,6 +80,13 @@ template <class T> class LiveEventQueue {
     std::size_t depth() const { return count_.load(); }
 
   private:
+    // Aggregate bound supplements slot count for variable-size envelopes and records.
+    static constexpr std::size_t byteLimit=64*1024*1024;
+    std::atomic<std::size_t> bytes_{};
+    static std::size_t weight(const T &item) {
+        if constexpr (requires { item.queueBytes(); }) return item.queueBytes();
+        else return 0;
+    }
     moodycamel::BlockingConcurrentQueue<std::optional<T>> queue_;
     std::size_t capacity_;
     std::function<void(bool)> onReject_;

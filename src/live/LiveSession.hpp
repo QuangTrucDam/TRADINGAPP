@@ -1,5 +1,6 @@
 #pragma once
 #include "core/Types.hpp"
+#include "marketdata/live/MarketEvidence.hpp"
 #include "portfolio/PortfolioAccounting.hpp"
 #include "strategy/ITradingModel.hpp"
 #include <memory>
@@ -29,6 +30,7 @@ struct LiveQuote {
     std::optional<EventTime> source_time;
     std::int64_t receipt_ns{};
     std::optional<std::uint64_t> update_id;
+    DisplaySize bid_size{}, ask_size{};
     bool operator==(const LiveQuote &) const = default;
 };
 enum class QuoteDecision { Accept, Duplicate, Outdated, Conflict, Invalid, InvalidTime };

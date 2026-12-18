@@ -29,7 +29,7 @@ constexpr std::pair<K, const char *> kinds[] = {
     {K::Connected,"connected"}, {K::Subscribed,"subscribed"}, {K::Heartbeat,"heartbeat"},
     {K::Trade,"trade"}, {K::Quote,"quote"}, {K::Timer,"timer"}, {K::Gap,"gap"},
     {K::Reject,"reject"}, {K::Start,"start"}, {K::Stop,"stop"}, {K::Indicator,"indicator"},
-    {K::End,"end"}, {K::Failure,"failure"}};
+    {K::End,"end"}, {K::Failure,"failure"}, {K::Rolling,"rolling_vwap"}, {K::Depth,"depth"}};
 constexpr std::pair<StrategyKind, const char *> strategies[] = {
     {StrategyKind::DoNothing,"idle"}, {StrategyKind::Scripted,"scripted"},
     {StrategyKind::Momentum,"momentum"}, {StrategyKind::VNMomentum,"vn_momentum"}};
@@ -97,24 +97,207 @@ Instrument instrumentFromJson(const QJsonObject &o) {
     return {natural(o, "id"), string(o, "symbol"), Currency::USD, integer(o, "price_scale"),
             integer(o, "step")};
 }
-QJsonObject tradeJson(const Trade &t) {
+constexpr std::pair<BuyerEvidence, const char *> buyers[] = {
+    {BuyerEvidence::Unavailable,"unavailable"}, {BuyerEvidence::Missing,"missing"},
+    {BuyerEvidence::Invalid,"invalid"}, {BuyerEvidence::Maker,"maker"}, {BuyerEvidence::Taker,"taker"}};
+
+QJsonValue sizeJson(DisplaySize size) {
+    switch (size.status()) {
+    case DisplaySize::Status::Available: return number(*size.atoms());
+    case DisplaySize::Status::Missing: return "missing";
+    case DisplaySize::Status::Invalid: return "invalid";
+    default: return "unavailable";
+    }
+}
+DisplaySize readSize(const QJsonObject &o, const char *key) {
+    const auto value = o.value(key);
+    if (value.isUndefined() || value == "unavailable") return {};
+    if (value == "missing") return DisplaySize::missing();
+    if (value == "invalid") return DisplaySize::invalid();
+    return DisplaySize::fromAtoms(integer(o,key));
+}
+QJsonObject tradeJson(const Trade &t, bool explicitEvidence = false) {
     QJsonObject o{{"time", number(t.time.time_since_epoch().count())},
                   {"price", number(t.price.units)},
                   {"quantity_atoms", number(t.quantity_atoms)}};
+    if (explicitEvidence || t.buyer != BuyerEvidence::Unavailable)
+        o["buyer"] = wire(buyers,t.buyer);
+    if (t.event_time)
+        o["event_ns"] = number(t.event_time->time_since_epoch().count());
     if (t.id)
         o["id"] = number(*t.id);
     return o;
 }
-QJsonObject quoteJson(const LiveQuote &q) {
+QJsonObject quoteJson(const LiveQuote &q, bool explicitEvidence = false) {
     QJsonObject o{
         {"bid", number(q.bid.units)}, {"ask", number(q.ask.units)}, {"receipt_ns", number(q.receipt_ns)}};
+    if (explicitEvidence || q.bid_size != DisplaySize{} || q.ask_size != DisplaySize{}) {
+        o["bid_atoms"] = sizeJson(q.bid_size);
+        o["ask_atoms"] = sizeJson(q.ask_size);
+    }
     if (q.source_time)
         o["time"] = number(q.source_time->time_since_epoch().count());
     if (q.update_id)
         o["update_id"] = number(*q.update_id);
     return o;
 }
-QJsonObject barJson(const Bar &b, bool legacy) {
+// Canonical, locale-free decimal tuples. An underscore means no evidence.
+// Only the exact inputs of ratios are authoritative. See E2-1 wire table.
+class Tuple {
+    QByteArray bytes_;
+  public:
+    Tuple() { bytes_.reserve(128); }
+    void push(Wide n) {
+        if (!bytes_.isEmpty()) bytes_ += ',';
+        char buffer[41];
+        if (n >= INT64_MIN && n <= INT64_MAX) {
+            auto end = std::to_chars(buffer, buffer+sizeof(buffer), static_cast<std::int64_t>(n)).ptr;
+            bytes_.append(buffer, end-buffer);
+            return;
+        }
+        const bool negative = n < 0;
+        auto end = buffer + sizeof(buffer);
+        auto p = end;
+        do {
+            const int digit = int(n % 10);
+            *--p = char('0' + std::abs(digit));
+            n /= 10;
+        } while (n);
+        if (negative) *--p = '-';
+        bytes_.append(p,end-p);
+    }
+    template<class T> void push(std::optional<T> n) {
+        if (n) push(*n);
+        else bytes_ += bytes_.isEmpty() ? "_" : ",_";
+    }
+    template<class... Ts> void fields(Ts... values) { (push(values), ...); }
+    const QByteArray &bytes() const { return bytes_; }
+};
+
+QString levelTuple(const std::vector<DepthLevel> &side) {
+    Tuple row;
+    for (auto [p,q]:side) row.fields(p.units,q);
+    return QString::fromLatin1(row.bytes());
+}
+std::vector<DepthLevel> parseLevels(const QJsonValue &v,std::size_t limit) {
+    if (!v.isString()) throw std::invalid_argument("Depth rows");
+    auto data=v.toString().toLatin1();
+    auto begin=data.constData(),end=begin+data.size();
+    std::vector<DepthLevel> result;
+    auto count=(std::count(begin,end,',')+1)/2;
+    if (std::size_t(count)>limit) throw std::invalid_argument("Too many depth rows");
+    result.reserve(count);
+    auto atom=[&] {
+        std::int64_t n{};
+        auto [p,ec]=std::from_chars(begin,end,n);
+        if (ec!=std::errc{} || (p!=end && *p!=',') || n<0)
+            throw std::invalid_argument("Invalid depth atom");
+        begin=p+(p!=end);
+        return n;
+    };
+    while (begin!=end) {
+        auto price=atom();
+        if (!price) throw std::invalid_argument("Depth price");
+        result.push_back({{price},atom()});
+    }
+    return result;
+}
+QJsonObject depthInput(const DepthEvent &e) {
+    return {{"type",int(e.kind)},{"request",number(e.request.id)},{"generation",number(e.request.generation)},
+        {"limit",e.request.limit},{"first",number(e.first)},{"last",number(e.last)},
+        {"event_ms",number(e.event_ms)},{"http",e.http},{"retry",e.retry_seconds},{"bytes",number(e.bytes)},
+        {"bids",levelTuple(e.bids)},{"asks",levelTuple(e.asks)}};
+}
+DepthMessage parseDepth(const QJsonObject &o,std::uint64_t epoch) {
+    auto e=std::make_shared<DepthEvent>();
+    int kind=o["type"].toInt(-1);
+    if (kind<0 || kind>int(DepthKind::Denied)) throw UnsupportedArchive("Depth input version");
+    e->kind=DepthKind(kind);
+    e->first=natural(o,"first");
+    e->last=natural(o,"last");
+    e->event_ms=natural(o,"event_ms");
+    e->bytes=natural(o,"bytes");
+    e->request={epoch,natural(o,"generation"),natural(o,"request"),o["limit"].toInt()};
+    e->http=o["http"].toInt();
+    e->retry_seconds=o["retry"].toInt();
+    const bool rest=e->kind==DepthKind::Snapshot || e->kind==DepthKind::RestError;
+    if (!epoch || !e->request.generation || rest!=bool(e->request.id) ||
+        e->retry_seconds<0 || e->bytes>DepthSync::maxSnapshot ||
+        (rest && (e->request.limit<1 || e->request.limit>7500)))
+        throw std::invalid_argument("Invalid depth identity");
+    e->bids=parseLevels(o["bids"],rest ? e->request.limit : DepthSync::maxDelta);
+    e->asks=parseLevels(o["asks"],rest ? e->request.limit : DepthSync::maxDelta-e->bids.size());
+    return e;
+}
+QJsonObject depthCommit(const ProcessorState &state) {
+    auto &v=*state.depth;
+    auto &s=v.status;
+    Tuple sync;
+    sync.fields(int(s.phase),int(s.fault),s.epoch,s.generation,s.request_id,s.snapshot,s.local,
+                s.recoveries,s.duplicates,s.failed_first,s.failed_last,s.expected,s.events,s.levels,
+                s.bytes,s.retries,s.receipt,s.deadline,s.retry_at,s.fresh(state.clock_ns));
+    QJsonObject result{{"sync",QString::fromLatin1(sync.bytes())}};
+    for (bool bid:{true,false}) {
+        auto &c=bid?v.bid:v.ask;
+        auto &side=bid?v.bids:v.asks;
+        Tuple t;
+        t.fields(c.boundary,c.initial,c.known,c.reliable,c.fingerprint);
+        if (!side.empty()) {
+            t.fields(side.front().level.price.units,side.front().level.atoms);
+            for (auto n:{5u,10u,20u,50u,100u})
+                if (side.size()>=n) t.fields(side[n-1].cumulative,side[n-1].notional);
+            t.fields(side.back().cumulative,side.back().notional);
+        }
+        result[bid?"bid":"ask"]=QString::fromLatin1(t.bytes());
+        if (state.checkpoint)
+            result[bid?"bids":"asks"]=levelTuple(bid?state.checkpoint->bids:state.checkpoint->asks);
+    }
+    return result;
+}
+
+QByteArray tradeTuple(const TradeTotals &t) {
+    Tuple row;
+    row.fields(t.period,t.samples,t.cursor,t.revision,t.rolling.numerator,t.rolling.quantity,
+               t.session.numerator,t.session.quantity,t.cvd.known,t.cvd.unknown,t.cvd.sum,t.cvd.current);
+    return row.bytes();
+}
+
+struct AnalyticsEvidence {
+    QByteArray book, pending, trades;
+    explicit AnalyticsEvidence(const ProcessorState &s) {
+        const auto &a = *s.analytics;
+        const auto &b = a.book;
+        const auto &p = b.point;
+        const auto &i = p.interval;
+        Tuple q;
+        q.fields(int(b.status),b.started,p.segment,p.observed.time_since_epoch().count(),
+                 i.start.time_since_epoch().count(),i.eligible,i.transitions,i.invalid,i.breaks,
+                 i.complete,i.ofi,b.event,p.cumulative);
+        if (b.baseline) {
+            const auto &v = *b.baseline;
+            q.fields(v.bid.units,v.ask.units,v.bid_size.atoms(),v.ask_size.atoms(),v.receipt_ns,v.update_id);
+        }
+        book = q.bytes();
+        Tuple rows;
+        rows.push(a.last_signed);
+        for (const auto &m : s.pending) {
+            if (!m.notional) break;
+            // The forming commitment already includes the newest minute's
+            // key and all six buckets. Earlier minutes need the full tuple.
+            if (s.forming && s.forming->start == m.start) {
+                rows.push(m.notional);
+            } else {
+                const auto &v = m.classified;
+                rows.fields(m.start.time_since_epoch().count(),m.notional,v.buy_atoms,v.sell_atoms,
+                            v.unknown_atoms,v.buy_count,v.sell_count,v.unknown_count);
+            }
+        }
+        pending = rows.bytes();
+        // An empty tuple denotes precisely the versioned initial totals.
+        if (a.trades != TradeTotals{}) trades = tradeTuple(a.trades);
+    }
+};
+QJsonObject barJson(const Bar &b, bool legacy, bool intermediate = false) {
     QJsonObject o{{"start", number(b.start.time_since_epoch().count())},
             {"end", number(b.end.time_since_epoch().count())},
             {"open", number(b.open.units)},
@@ -123,6 +306,17 @@ QJsonObject barJson(const Bar &b, bool legacy) {
             {"close", number(b.close.units)},
             {"volume_atoms", number(b.volume_atoms)},
             {"sequence", number(b.sequence)}};
+    if (b.finalized && !legacy) {
+        Tuple row;
+        row.fields(b.notional,b.direction.delta);
+        o["flow"] = QString::fromLatin1(row.bytes());
+        if (intermediate) o["totals"] = QString::fromLatin1(tradeTuple(*b.finalized));
+    }
+    if (b.classified && !legacy) {
+        const auto &v = *b.classified;
+        o["classified"] = QJsonArray{number(v.buy_atoms), number(v.sell_atoms), number(v.unknown_atoms),
+                                     number(v.buy_count), number(v.sell_count), number(v.unknown_count)};
+    }
     if (!legacy)
         o["trade_count"] = number(b.trade_count);
     return o;
@@ -289,12 +483,13 @@ SessionConfiguration configurationFromJson(const QJsonObject &o) {
     validateSession(c);
     return c;
 }
-QJsonObject inputJson(const Input &i) {
+QJsonObject inputJson(const Input &i, MarketPolicy market) {
     QJsonObject o{{"kind", wire(kinds, i.kind)},   {"sequence", number(i.sequence)},
                   {"command_id", number(i.command_id)}, {"time", number(i.time.time_since_epoch().count())},
                   {"clock_ns", number(i.clock_ns)},     {"receipt_ns", number(i.receipt_ns)},
                   {"reason", text(safeReason(i.reason))}, {"session_id", paperIdentity(i.session_id)},
                   {"period", number(i.period)}};
+    if (i.depth) o["depth"]=depthInput(*i.depth);
     if (i.discarded_batch)
         o["discarded_batch"] = true;
     if (i.receipt_utc) {
@@ -307,9 +502,9 @@ QJsonObject inputJson(const Input &i) {
     if (i.epoch)
         o["epoch"] = number(i.epoch);
     if (i.trade)
-        o["trade"] = tradeJson(*i.trade);
+        o["trade"] = tradeJson(*i.trade,market != MarketPolicy::R3D);
     if (i.quote)
-        o["quote"] = quoteJson(*i.quote);
+        o["quote"] = quoteJson(*i.quote,market != MarketPolicy::R3D);
     if (i.configuration) {
         auto cfg = configurationJson(*i.configuration);
         o["configuration"] = cfg;
@@ -331,6 +526,7 @@ Input inputFromJson(const QJsonObject &o) {
         i.dispatch_utc = time(o, "dispatch_utc_ns");
     if (o.contains("epoch"))
         i.epoch = natural(o, "epoch");
+    if (i.kind==K::Depth) i.depth=parseDepth(o["depth"].toObject(),i.epoch);
     i.command_id = natural(o, "command_id");
     i.time = time(o, "time");
     i.clock_ns = integer(o, "clock_ns");
@@ -343,6 +539,10 @@ Input inputFromJson(const QJsonObject &o) {
         Trade trade{time(t, "time"), Price{integer(t, "price")}, integer(t, "quantity_atoms"), {}};
         if (t.contains("id"))
             trade.id = natural(t, "id");
+        if (t.contains("buyer"))
+            trade.buyer = decodeEnum(buyers,t.value("buyer"));
+        if (t.contains("event_ns"))
+            trade.event_time = time(t,"event_ns");
         i.trade = trade;
     }
     if (o.contains("quote")) {
@@ -352,6 +552,8 @@ Input inputFromJson(const QJsonObject &o) {
             quote.source_time = time(q, "time");
         if (q.contains("update_id"))
             quote.update_id = natural(q, "update_id");
+        quote.bid_size = readSize(q,"bid_atoms");
+        quote.ask_size = readSize(q,"ask_atoms");
         i.quote = quote;
     }
     if (o.contains("configuration")) {
@@ -365,7 +567,8 @@ Input inputFromJson(const QJsonObject &o) {
 QJsonObject resultJson(const ProcessingResult &r, bool legacy) {
     QJsonArray bars, events;
     for (const auto &b : r.bars)
-        bars.append(barJson(b, legacy));
+        // The last seal is already exact in commit.analytics.trades.
+        bars.append(barJson(b, legacy, &b != &r.bars.back()));
     for (const auto &t : r.transitions) {
         const auto reason = legacy || t.kind == "decision" ? t.reason : safeReason(t.reason);
         QJsonObject o{{"kind", text(t.kind)}, {"reason", text(reason)}};
@@ -381,7 +584,16 @@ QJsonObject resultJson(const ProcessingResult &r, bool legacy) {
             o["execution"] = executionJson(*t.execution);
         events.append(o);
     }
-    return {{"quality", text(r.quality)}, {"bars", bars}, {"events", events}};
+    QJsonObject result{{"quality", text(r.quality)}, {"bars", bars}, {"events", events}};
+    if (r.closed_interval && !legacy) {
+        const auto &p = *r.closed_interval;
+        const auto &i = p.interval;
+        Tuple row;
+        row.fields(i.start.time_since_epoch().count(),i.eligible,i.transitions,i.invalid,i.breaks,
+                   i.complete,i.ofi,p.cumulative,p.segment,p.observed.time_since_epoch().count());
+        result["quote_interval"] = QString::fromLatin1(row.bytes());
+    }
+    return result;
 }
 QJsonObject stateJson(const ProcessorState &s, bool legacy) {
     QJsonObject o{{"feed_state", text(s.feed_state)},
@@ -403,7 +615,13 @@ QJsonObject stateJson(const ProcessorState &s, bool legacy) {
                   {"indicator_period", number(s.indicator_period)},
                   {"warmup", number(s.warmup)},
                   {"paper", paperJson(s.paper,legacy)}};
+    if (s.depth) o["depth"]=depthCommit(s);
     if (!legacy) {
+        if (s.analytics) {
+            const AnalyticsEvidence e(s);
+            o["analytics"] = QJsonObject{{"book",QString::fromLatin1(e.book)},
+                {"pending",QString::fromLatin1(e.pending)}, {"trades",QString::fromLatin1(e.trades)}};
+        }
         const auto &q = s.quote_quality;
         o["quote_quality"] = QJsonObject{{"epoch",number(q.epoch)}, {"blocked",q.blocked},
             {"accepted",number(q.accepted)}, {"duplicates",number(q.duplicates)},
@@ -435,6 +653,7 @@ QJsonObject stateJson(const ProcessorState &s, bool legacy) {
         o["pending_orders"] = pending;
         o["paper_gate"] = text(s.paper.blocked_reason);
     }
+    if (s.trade_conflicts) o["trade_conflicts"] = number(s.trade_conflicts);
     if (s.last)
         o["last"] = tradeJson(*s.last);
     if (s.quote)
@@ -454,10 +673,26 @@ QJsonObject r4Policies() {
     return {{"event","normalized-1"}, {"interpreter","dispatch-1"}, {"strategy","R1A"},
             {"execution","paper-1"}, {"accounting","R1B"}, {"market_data","R3D"}};
 }
-QJsonObject policies() {
+QJsonObject r5Policies() {
     auto p = r4Policies();
     p["strategy"] = "R5";
     p["execution"] = "paper-2-full-fill-unlimited";
+    return p;
+}
+QJsonObject e1Policies() {
+    auto p = r5Policies();
+    p["event"] = "normalized-2";
+    p["market_data"] = "E1";
+    return p;
+}
+QJsonObject policies() {
+    auto p = e1Policies();
+    p["analytics"] = "E2-1";
+    return p;
+}
+QJsonObject depthPolicies() {
+    auto p=policies();
+    p["depth"]="E3-1";
     return p;
 }
 }
@@ -473,11 +708,19 @@ QJsonObject recordingMetadata(const QJsonObject &source) {
         {"entitlement",crypto ? "public" : "unverified"}, {"account","none_until_start"},
         {"created_utc_ms",number(QDateTime::currentMSecsSinceEpoch())}, {"build_id",M3_BUILD_ID},
         {"code_sha256",M3_SOURCE_HASH}, {"compiler",M3_COMPILER_INFO}, {"qt",qVersion()}};
+    if (source["depth_limit"].toInt()) {
+        m["policies"]=depthPolicies();
+        m["depth_limit"]=source["depth_limit"].toInt();
+    }
     validateMetadata(m);
     return m;
 }
 void validateMetadata(const QJsonObject &m) {
-    if (m["schema"] != 4 || (m["policies"] != policies() && m["policies"] != r4Policies()) || m.contains("required"))
+    const bool depth=m["policies"]==depthPolicies();
+    if (depth!=m.contains("depth_limit") || (depth && (m["provider"]!="binance" ||
+        m["depth_limit"].toInt()<1 || m["depth_limit"].toInt()>7500)))
+        throw UnsupportedArchive("Unsupported depth configuration");
+    if (m["schema"] != 4 || (!depth && m["policies"] != policies() && m["policies"] != e1Policies() && m["policies"] != r5Policies() && m["policies"] != r4Policies()) || m.contains("required"))
         throw UnsupportedArchive("Unsupported schema, policy or required extension");
     const auto crypto = m["provider"] == "binance";
     static const QRegularExpression symbol("^[A-Z0-9:._/-]{1,64}\\z"), hash("^[a-f0-9]{64}\\z");
@@ -532,6 +775,94 @@ void exact(QByteArray &out, auto value) {
     *result.ptr = '"';
     out.append(digits, result.ptr + 1 - digits);
 }
+void appendTrade(QByteArray &out, const Trade &t, bool explicitEvidence) {
+    out += '{';
+    if (explicitEvidence || t.buyer != BuyerEvidence::Unavailable) {
+        out += R"("buyer":)";
+        scalar(out,wire(buyers,t.buyer));
+        out += ',';
+    }
+    if (t.event_time) {
+        out += R"("event_ns":)";
+        exact(out,t.event_time->time_since_epoch().count());
+        out += ',';
+    }
+    if (t.id) {
+        out += R"("id":)";
+        exact(out,*t.id);
+        out += ',';
+    }
+    out += R"("price":)";
+    exact(out,t.price.units);
+    out += R"(,"quantity_atoms":)";
+    exact(out,t.quantity_atoms);
+    out += R"(,"time":)";
+    exact(out,t.time.time_since_epoch().count());
+    out += '}';
+}
+
+void appendQuote(QByteArray &out, const LiveQuote &q, bool explicitEvidence) {
+    const bool sizes = explicitEvidence || q.bid_size != DisplaySize{} || q.ask_size != DisplaySize{};
+    auto size = [&](DisplaySize v) {
+        if (auto n = v.atoms()) exact(out,*n);
+        else scalar(out,sizeJson(v));
+    };
+    out += R"({"ask":)";
+    exact(out,q.ask.units);
+    if (sizes) {
+        out += R"(,"ask_atoms":)";
+        size(q.ask_size);
+    }
+    out += R"(,"bid":)";
+    exact(out,q.bid.units);
+    if (sizes) {
+        out += R"(,"bid_atoms":)";
+        size(q.bid_size);
+    }
+    out += R"(,"receipt_ns":)";
+    exact(out,q.receipt_ns);
+    if (q.source_time) {
+        out += R"(,"time":)";
+        exact(out,q.source_time->time_since_epoch().count());
+    }
+    if (q.update_id) {
+        out += R"(,"update_id":)";
+        exact(out,*q.update_id);
+    }
+    out += '}';
+}
+
+// Common producer path only. Keep all dynamic text and configuration
+// behind the same privacy policy and canonical reference encoder.
+void appendInput(QByteArray &out, const Input &i) {
+    if (i.configuration || !i.reason.empty() || !i.session_id.empty() || i.discarded_batch ||
+        (i.kind != K::Trade && i.kind != K::Quote)) {
+        out += canonical(inputJson(i));
+        return;
+    }
+    auto field = [&](const char *name, auto n) { out += name; exact(out,n); };
+    field(R"({"clock_ns":)",i.clock_ns);
+    field(R"(,"command_id":)",i.command_id);
+    if (i.dispatch_utc) field(R"(,"dispatch_utc_ns":)",i.dispatch_utc->time_since_epoch().count());
+    if (i.receipt_utc) field(R"(,"envelope_sequence":)",i.envelope_sequence);
+    if (i.epoch) field(R"(,"epoch":)",i.epoch);
+    out += i.kind == K::Trade ? R"(,"kind":"trade")" : R"(,"kind":"quote")";
+    if (i.receipt_utc) field(R"(,"observation_index":)",i.observation_index);
+    field(R"(,"period":)",i.period);
+    if (i.quote) {
+        out += R"(,"quote":)";
+        appendQuote(out,*i.quote,true);
+    }
+    field(R"(,"reason":"","receipt_ns":)",i.receipt_ns);
+    if (i.receipt_utc) field(R"(,"receipt_utc_ns":)",i.receipt_utc->time_since_epoch().count());
+    field(R"(,"sequence":)",i.sequence);
+    field(R"(,"session_id":"","time":)",i.time.time_since_epoch().count());
+    if (i.trade) {
+        out += R"(,"trade":)";
+        appendTrade(out,*i.trade,true);
+    }
+    out += '}';
+}
 void appendCommit(QByteArray &out, const ProcessorState &s) {
     const auto &c = s.channels;
     const auto &q = s.quote_quality;
@@ -546,7 +877,18 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     auto optional = [&](const char *key, auto value) {
         if (value) integerField(key, *value);
     };
-    out += R"({"channels":{)";
+    out += '{';
+    if (s.analytics) {
+        const AnalyticsEvidence e(s);
+        out += R"("analytics":{"book":")";
+        out += e.book;
+        out += R"(","pending":")";
+        out += e.pending;
+        out += R"(","trades":")";
+        out += e.trades;
+        out += R"("},)";
+    }
+    out += R"("channels":{)";
     if (c.ack_ns) integerField(R"("ack_ns":)", *c.ack_ns);
     if (c.ack_ns) out += ',';
     flag(R"("clock_fault":)", c.clock_fault);
@@ -563,6 +905,10 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     integerField(R"(},"clock_ns":)", s.clock_ns);
     integerField(R"(,"command_ack":)", s.command_ack);
     flag(R"(,"connected":)", s.connected);
+    if (s.depth) {
+        out+=R"(,"depth":)";
+        out+=canonical(depthCommit(s));
+    }
     integerField(R"(,"discarded_batches":)", s.discarded_batches);
     integerField(R"(,"duplicates":)", s.duplicates);
     if (s.ema) {
@@ -576,7 +922,18 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     scalar(out,text(s.feed_state));
     if (s.forming) {
         const auto &b = *s.forming;
-        integerField(R"(,"forming":{"close":)", b.close.units);
+        out += R"(,"forming":{)";
+        if (b.classified) {
+            const auto &v = *b.classified;
+            integerField(R"("classified":[)", v.buy_atoms);
+            integerField(",", v.sell_atoms);
+            integerField(",", v.unknown_atoms);
+            integerField(",", v.buy_count);
+            integerField(",", v.sell_count);
+            integerField(",", v.unknown_count);
+            out += "],";
+        }
+        integerField(R"("close":)", b.close.units);
         integerField(R"(,"end":)", b.end.time_since_epoch().count());
         integerField(R"(,"high":)", b.high.units);
         integerField(R"(,"low":)", b.low.units);
@@ -592,7 +949,7 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     integerField(R"(,"indicator_resets":)", s.indicator_resets);
     if (s.last) {
         out += R"(,"last":)";
-        out += canonical(tradeJson(*s.last));
+        appendTrade(out,*s.last,false);
     }
     integerField(R"(,"late":)", s.late);
     out += R"(,"paper":)";
@@ -609,7 +966,7 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     integerField(R"(],"processed":)", s.processed);
     if (s.quote) {
         out += R"(,"quote":)";
-        out += canonical(quoteJson(*s.quote));
+        appendQuote(out,*s.quote,false);
     }
     integerField(R"(,"quote_quality":{"accepted":)", q.accepted);
     flag(R"(,"blocked":)", q.blocked);
@@ -634,6 +991,7 @@ void appendCommit(QByteArray &out, const ProcessorState &s) {
     }
     flag(R"(,"subscribed":)", s.subscribed);
     integerField(R"(,"time":)", s.now.time_since_epoch().count());
+    if (s.trade_conflicts) integerField(R"(,"trade_conflicts":)", s.trade_conflicts);
     integerField(R"(,"trades":)", s.trades);
     integerField(R"(,"warmup":)", s.warmup);
     integerField(R"(,"watermark":)", s.watermark.time_since_epoch().count());
@@ -650,7 +1008,7 @@ QByteArray encodeStep(const Input &in, const ProcessingResult &result, const Pro
     out += R"(,"commit":)";
     appendCommit(out,state);
     out += R"(,"input":)";
-    out += canonical(inputJson(in));
+    appendInput(out,in);
     out += R"(,"kind":"step","output":)";
     out += canonical(resultJson(result));
     if (processing_ns) {
@@ -729,6 +1087,14 @@ std::string evidence(const QJsonValue &v) {
 void compare(const std::string &key, QJsonValue recorded, QJsonValue actual) {
     if (recorded == actual)
         return;
+    if (key=="commit.depth.bids" || key=="commit.depth.asks") {
+        auto a=parseLevels(recorded,DepthBook::maxStored);
+        auto b=parseLevels(actual,DepthBook::maxStored);
+        for (std::size_t i=0;i<std::min(a.size(),b.size());++i)
+            if (a[i]!=b[i]) throw Difference{key+" expected price "+std::to_string(a[i].price.units)+
+                " quantity "+std::to_string(a[i].atoms)+" actual price "+std::to_string(b[i].price.units)+
+                " quantity "+std::to_string(b[i].atoms)};
+    }
     if (recorded.isObject() && actual.isObject()) {
         const auto expected = recorded.toObject(), generated = actual.toObject();
         for (auto it = generated.begin(); it != generated.end(); ++it)
@@ -766,11 +1132,16 @@ ReviewResult decisionReplay(const Archive &archive, double speed, std::atomic<bo
         LiveProcessor processor(symbol, provider == "binance" || (provider.isEmpty() && symbol == "BTCUSDT")
                                             ? Provider::Binance : Provider::Finnhub,
                                 legacy || archive.metadata["policies"] == r4Policies()
-                                    ? PaperPolicy::R4 : PaperPolicy::R5);
+                                    ? PaperPolicy::R4 : PaperPolicy::R5,
+                                archive.metadata["policies"] == policies() || archive.metadata.contains("depth_limit") ? MarketPolicy::E2 :
+                                archive.metadata["policies"] == e1Policies() ? MarketPolicy::E1 : MarketPolicy::R3D,
+                                DepthConfig{archive.metadata.contains("depth_limit"),archive.metadata["depth_limit"].toInt(1000)});
         std::optional<std::int64_t> origin;
         visitSteps(archive, [&](const QJsonObject &step, const Archive &location) {
             auto input = inputFromJson(step.value("input").toObject());
             where = position(location,input);
+            if (input.depth) where+="epoch "+std::to_string(input.epoch)+" generation "+
+                std::to_string(input.depth->request.generation)+" update "+std::to_string(input.depth->last)+" ";
             if (!origin)
                 origin = input.clock_ns;
             if (speed > 0) {
@@ -1043,7 +1414,12 @@ ReviewResult reviewRecording(const std::string &path, double speed, std::atomic<
     }
     const auto policy = legacy ? (a.metadata["market_data_policy"] == "R3" ?
         "R3 market policy only" : "undeclared historical policies") :
+        a.metadata["policies"] == depthPolicies() ? "Binance Spot depth E3-1 / market E1 / analytics E2-1" :
         a.metadata["policies"] == policies() ?
+        "normalized-2 / dispatch-1 / strategy R5 / paper-2 full fills, unlimited liquidity / accounting R1B / market E1 / analytics E2-1" :
+        a.metadata["policies"] == e1Policies() ?
+        "normalized-2 / dispatch-1 / strategy R5 / paper-2 full fills, unlimited liquidity / accounting R1B / market E1" :
+        a.metadata["policies"] == r5Policies() ?
         "normalized-1 / dispatch-1 / strategy R5 / paper-2 full fills, unlimited liquidity / accounting R1B / market R3D" :
         a.metadata["policies"] == r4Policies() ?
         "normalized-1 / dispatch-1 / strategy R1A / paper-1 / accounting R1B / market R3D" : "unknown";

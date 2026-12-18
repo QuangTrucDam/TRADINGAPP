@@ -9,7 +9,7 @@
 namespace trading_app_cli::live {
 QJsonObject configurationJson(const SessionConfiguration &);
 SessionConfiguration configurationFromJson(const QJsonObject &);
-QJsonObject inputJson(const Input &);
+QJsonObject inputJson(const Input &, MarketPolicy market = MarketPolicy::E1);
 Input inputFromJson(const QJsonObject &);
 struct UnsupportedArchive : std::invalid_argument { using std::invalid_argument::invalid_argument; };
 QJsonObject recordingMetadata(const QJsonObject &source);
