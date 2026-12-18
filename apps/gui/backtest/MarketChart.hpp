@@ -22,6 +22,7 @@ private:
     std::shared_ptr<const ViewData> data_;
     double start_{0};
     double end_{1};
+    double hoverY_{};
     int hoverX_{-1};
     bool dragging_{false};
     double previousX_{0};

@@ -163,7 +163,7 @@ int main(int argc, char* argv[]) {
             padding: 0 4px;
         }
 
-        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+        QLineEdit, QComboBox {
             background: #1c2937;
             border: 1px solid #50657c;
             border-radius: 4px;
@@ -171,9 +171,16 @@ int main(int argc, char* argv[]) {
             min-height: 20px;
         }
 
-        QLineEdit:focus, QComboBox:focus,
-        QSpinBox:focus, QDoubleSpinBox:focus {
+        QLineEdit:focus, QComboBox:focus {
             border-color: #f5ce57;
+        }
+
+        /* Let Qt paint the spin frame and arrows together. A custom frame alone
+           unbalances the native spin-button painter on Qt 6.5 offscreen. */
+        QSpinBox, QDoubleSpinBox {
+            background: #1c2937;
+            min-height: 26px;
+            padding: 2px;
         }
 
         QPushButton {

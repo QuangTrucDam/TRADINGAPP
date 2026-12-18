@@ -154,7 +154,7 @@ if(TRADING_BUILD_GUI)
     target_include_directories(desktop_backtest PUBLIC apps/gui apps/gui/backtest)
     target_link_libraries(desktop_backtest PUBLIC Qt6::Widgets Qt6::Concurrent simulation_wiring)
     enable_warnings(desktop_backtest)
-    add_library(desktop_live apps/gui/live/LiveFeedController.cpp apps/gui/live/LiveTradingPage.cpp
+    add_library(desktop_live apps/gui/live/DepthPanel.cpp apps/gui/live/LiveFeedController.cpp apps/gui/live/LiveTradingPage.cpp
         apps/gui/live/LiveMarketChart.cpp apps/gui/live/SessionReviewDialog.cpp
         apps/gui/live/LiveTradingPage.hpp apps/gui/live/SessionReviewDialog.hpp)
     target_include_directories(desktop_live PUBLIC apps/gui apps/gui/live)

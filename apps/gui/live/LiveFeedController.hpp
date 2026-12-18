@@ -8,9 +8,11 @@ class LiveFeedController final : public QObject {
     explicit LiveFeedController(QObject *parent = nullptr) : QObject(parent) {}
     bool busy() const { return bool(pipeline_); }
     bool pendingCommand() const { return pending_command_ > last_.command_ack; }
-    void connectFeed(const QString &symbol, bool enable_bidask = false);
+    void connectFeed(const QString &symbol, bool enable_bidask = false,
+                     trading_app_cli::live::DepthConfig depth = {});
     void connectDemo();
     void disconnectFeed();
+    std::uint64_t setRollingPeriod(std::size_t);
     std::uint64_t setIndicatorPeriod(std::size_t);
     std::uint64_t startPaper(trading_app_cli::live::SessionConfiguration);
     std::uint64_t stopPaper();
@@ -25,6 +27,6 @@ class LiveFeedController final : public QObject {
     std::unique_ptr<trading_app_cli::live::LivePipeline> pipeline_;
     trading_app_cli::live::Snapshot last_;
     std::uint64_t pending_command_{};
-    std::size_t period_{14};
+    std::size_t period_{14}, rolling_{20};
 };
 }

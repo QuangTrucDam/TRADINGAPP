@@ -3,12 +3,13 @@
 #include <stdexcept>
 namespace trading_app_desktop {
 using namespace trading_app_cli::live;
-void LiveFeedController::connectFeed(const QString &symbol, bool enable_bidask) {
+void LiveFeedController::connectFeed(const QString &symbol, bool enable_bidask, DepthConfig depth) {
     if (busy())
         throw std::logic_error("Previous connection is still active/cleaning up");
     auto env = readDotEnv(".env");
     Configuration c;
     c.symbol = symbol.toStdString();
+    c.depth=depth;
     if (c.symbol != "BTCUSDT") {
         c.provider = Provider::Finnhub;
         c.api_key = configuredValue(env, "FINNHUB_API_KEY");
@@ -28,6 +29,7 @@ void LiveFeedController::connectFeed(const QString &symbol, bool enable_bidask) 
     pending_command_ = 0;
     last_ = {};
     pipeline_ = std::make_unique<LivePipeline>(std::move(c));
+    if (rolling_ != 20) pipeline_->setRollingPeriod(rolling_);
     if (period_ != 14)
         pipeline_->setIndicatorPeriod(period_);
 }
@@ -45,10 +47,17 @@ void LiveFeedController::connectDemo() {
     pending_command_ = 0;
     last_ = {};
     pipeline_ = std::make_unique<LivePipeline>(std::move(c));
+    if (rolling_ != 20) pipeline_->setRollingPeriod(rolling_);
 }
 void LiveFeedController::disconnectFeed() {
     if (pipeline_)
         pipeline_->requestStop();
+}
+std::uint64_t LiveFeedController::setRollingPeriod(std::size_t n) {
+    if (!n || n > 10000) throw std::invalid_argument("VWAP period outside 1..10000");
+    const auto id = pipeline_ ? pipeline_->setRollingPeriod(n) : 0;
+    rolling_ = n;
+    return id;
 }
 std::uint64_t LiveFeedController::setIndicatorPeriod(std::size_t n) {
     period_ = n;

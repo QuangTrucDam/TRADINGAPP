@@ -3,6 +3,10 @@
 #include <QScopeGuard>
 #include "LiveFeedController.hpp"
 #include "LiveMarketChart.hpp"
+#include "DepthPanel.hpp"
+#include "MarketDisplay.hpp"
+#include <QTreeWidget>
+#include <QTabWidget>
 #include "SessionReviewDialog.hpp"
 #include "core/FixedPoint.hpp"
 #include "marketdata/live/LiveConfiguration.hpp"
@@ -84,7 +88,7 @@ QSpinBox *spin(QWidget *p, int low, int high, int value) {
 struct LiveTradingPage::Ui {
     QFutureWatcher<bool> exporting;
     QComboBox *instrument{}, *indicator{}, *strategy{};
-    QLabel *source{}, *trade{}, *quote{}, *reference{}, *indicator_value{}, *connection{}, *diagnostics{},
+    QLabel *stats{}, *source{}, *trade{}, *quote{}, *reference{}, *indicator_value{}, *connection{}, *diagnostics{},
         *message{}, *paper_state{};
     QPushButton *connect{}, *disconnect{}, *start{}, *stop{}, *demo{}, *review{}, *export_recording{},
         *performance{};
@@ -95,7 +99,15 @@ struct LiveTradingPage::Ui {
     QLineEdit *cash{}, *fee{}, *max_notional{};
     QGroupBox *configuration{};
     LiveMarketChart *chart{};
+    QTabWidget *views{};
+    DepthPanel *depth{};
+    QCheckBox *enableDepth{};
+    QSpinBox *limit{};
     QTableWidget *orders{};
+    QTabWidget *activity{};
+    QTreeWidget *tape{};
+    std::uint64_t tapeVersion{};
+    std::string tapeSession;
     std::array<QLabel *, 13> account{};
     Snapshot snapshot;
     TimingSeries gui_observation_age;
@@ -114,26 +126,90 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     root->addWidget(heading);
     auto *split = new QSplitter(this);
     root->addWidget(split, 1);
-    auto *market = new QWidget(split);
+    u.views=new QTabWidget(split);
+    u.views->setObjectName("marketViews");
+    auto *market = new QWidget(u.views);
+    u.views->addTab(market,"Market");
+    u.depth=new DepthPanel(u.views);
+    u.views->addTab(u.depth,"Level 2");
     auto *left = new QVBoxLayout(market);
     left->setContentsMargins(0, 0, 12, 0);
     u.instrument = new QComboBox(market);
     u.instrument->setObjectName("liveInstrument");
     u.instrument->addItems({"BTCUSDT", "SPY", "AAPL", "AMZN", "GOOGL", "NVDA", "TSLA"});
     left->addWidget(u.instrument);
-    u.source = new QLabel("Binance public spot observations · USDT / BTC", market);
+    u.source = new QLabel("Binance public spot · observation only · USDT / BTC", market);
     u.source->setWordWrap(true);
     left->addWidget(u.source);
     u.trade = new QLabel("Last trade: —", market);
+    u.trade->setWordWrap(true);
     u.trade->setObjectName("liveMarketPrice");
     left->addWidget(u.trade);
     u.quote = new QLabel("Bid/ask: waiting for observations", market);
+    u.quote->setObjectName("liveBook");
     u.quote->setWordWrap(true);
     left->addWidget(u.quote);
     u.reference = new QLabel(market);
     u.reference->setWordWrap(true);
     left->addWidget(u.reference);
+    u.stats = new QLabel(market);
+    u.stats->setObjectName("microstructureStats");
+    u.stats->setWordWrap(true);
+    u.stats->setStyleSheet("font-size:12px; color:#bcd3de; background:#142330; padding:5px");
+    left->addWidget(u.stats);
+    auto *options = new QHBoxLayout;
+    auto *flowPanel = new QComboBox(market);
+    flowPanel->setObjectName("flowPanel");
+    flowPanel->addItems({"Hide flow", "Delta", "CVD", "Volume imbalance", "Count imbalance",
+                     "OBI · receipt", "OFI · minute", "OFI · cumulative"});
+    flowPanel->setToolTip("Trade panels use sealed minutes. Book panels use receipt UTC including the open minute. "
+                      "Dashed lines and faded bars indicate partial coverage.");
+    auto *overlay = new QComboBox(market);
+    overlay->setObjectName("priceOverlay");
+    overlay->addItems({"No overlay", "Session VWAP", "Rolling VWAP", "Mid · receipt", "Micro · receipt", "SMA · latest", "EMA · latest"});
+    overlay->setToolTip("VWAP by sealed minute end. Dots show the last eligible quote sample at its receipt time.");
+    auto *rolling = spin(market,1,10000,20);
+    rolling->setObjectName("rollingPeriod");
+    rolling->setKeyboardTracking(false);
+    rolling->setToolTip("Rolling VWAP requires N new sealed bars after a period change.");
+    options->addWidget(flowPanel);
+    options->addWidget(overlay);
+    options->addWidget(new QLabel("VWAP N",market));
+    options->addWidget(rolling);
+    left->addLayout(options);
     u.chart = new LiveMarketChart(market);
+    auto *volume = new QComboBox(market);
+    volume->setObjectName("volumeMode");
+    volume->addItems({"Standard Volume", "Classified Volume"});
+    volume->setToolTip("Standard follows price direction. Classified stacks buy, sell and unknown from bottom to top.");
+    auto *reset = new QPushButton("Reset 45",market);
+    auto *latest = new QPushButton("Follow live",market);
+    latest->setToolTip("Wheel to zoom, drag to pan, click to resume following the latest minute");
+    auto *navigation = new QHBoxLayout;
+    navigation->addWidget(volume);
+    navigation->addStretch();
+    navigation->addWidget(reset);
+    navigation->addWidget(latest);
+    left->addLayout(navigation);
+    connect(volume,&QComboBox::currentIndexChanged,u.chart,[chart=u.chart](int i){chart->setClassified(i==1);});
+    connect(reset,&QPushButton::clicked,u.chart,&LiveMarketChart::resetZoom);
+    connect(latest,&QPushButton::clicked,u.chart,&LiveMarketChart::follow);
+    auto change = guiSlot<int>([chart=u.chart,flowPanel,overlay](int) {
+        chart->select(flowPanel->currentIndex(),overlay->currentIndex());
+    });
+    connect(flowPanel,&QComboBox::currentIndexChanged,this,change);
+    connect(overlay,&QComboBox::currentIndexChanged,this,change);
+    flowPanel->setCurrentIndex(1);
+    overlay->setCurrentIndex(1);
+    connect(rolling,&QSpinBox::valueChanged,this,guiSlot<int>([this,rolling](int value) {
+        try {
+            controller_->setRollingPeriod(value);
+        } catch (const std::exception &) {
+            QSignalBlocker block(rolling);
+            if (ui_->snapshot.analytics) rolling->setValue(int(ui_->snapshot.analytics->trades.period));
+            ui_->message->setText("Rolling period change unavailable");
+        }
+    }));
     u.chart->setObjectName("liveMarketChart");
     left->addWidget(u.chart, 3);
     auto *indicator_row = new QHBoxLayout;
@@ -156,7 +232,18 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     u.orders->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     u.orders->horizontalHeader()->setStretchLastSection(true);
     u.orders->setMaximumHeight(200);
-    left->addWidget(u.orders, 1);
+    u.activity = new QTabWidget(market);
+    u.activity->setStyleSheet("QTabBar::tab { background:#1c2937; color:#c7d5e5; padding:5px 12px; }"
+                              "QTabBar::tab:selected { background:#354d66; color:white; }");
+    u.tape = new QTreeWidget(u.activity);
+    u.tape->setObjectName("liveTradeTape");
+    u.tape->setRootIsDecorated(false);
+    u.tape->setUniformRowHeights(true);
+    u.tape->setHeaderLabels({"Time UTC", "Price", "Quantity", "Aggressor"});
+    u.tape->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    u.activity->addTab(u.tape, "Recent trades");
+    u.activity->addTab(u.orders, "Paper orders");
+    left->addWidget(u.activity, 1);
     auto *scroll = new QScrollArea(split);
     scroll->setWidgetResizable(true);
     scroll->setMinimumWidth(355);
@@ -171,6 +258,14 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     u.bidask = new QCheckBox("Enable Finnhub bid/ask", connection);
     u.bidask->setToolTip("Poll Finnhub /stock/bidask only if your account permits it.");
     connection_layout->addWidget(u.bidask);
+    auto *depthOptions=new QHBoxLayout;
+    u.enableDepth=new QCheckBox("Binance Level 2",connection);
+    u.enableDepth->setObjectName("enableDepth");
+    u.limit=spin(connection,1,7500,1000);
+    u.limit->setToolTip("Snapshot levels per side · large limits use more REST request weight");
+    depthOptions->addWidget(u.enableDepth);
+    depthOptions->addWidget(u.limit);
+    connection_layout->addLayout(depthOptions);
     u.connect = new QPushButton("Connect feed", connection);
     u.connect->setObjectName("connectLiveFeed");
     connection_layout->addWidget(u.connect);
@@ -287,7 +382,8 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     connect(u.connect, &QPushButton::clicked, this, guiSlot([this] {
         try {
             demo_ = false;
-            controller_->connectFeed(ui_->instrument->currentText(), ui_->bidask->isChecked());
+            controller_->connectFeed(ui_->instrument->currentText(), ui_->bidask->isChecked(),
+                {ui_->instrument->currentText()=="BTCUSDT" && ui_->enableDepth->isChecked(),ui_->limit->value()});
             ui_->message->clear();
             poll();
         } catch (const std::exception &) {
@@ -325,12 +421,19 @@ LiveTradingPage::LiveTradingPage(QWidget *parent, SharedEngineGate gate)
     connect(u.export_recording, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::exportRecording));
     connect(u.performance, &QPushButton::clicked, this, guiSlot(this, &LiveTradingPage::exportPerformance));
     connect(u.instrument, &QComboBox::currentTextChanged, this, guiSlot<const QString &>([this](const QString &symbol) {
-        ui_->source->setText(symbol == "BTCUSDT" ? "Binance public spot · USDT / BTC"
+        ui_->source->setText(symbol == "BTCUSDT" ? "Binance public spot · observation only · USDT / BTC"
                                                  : "Finnhub · confirm account coverage and delay");
         ui_->trade->setText("Last trade: —");
         ui_->quote->setText("Bid/ask: —");
         ui_->reference->clear();
+        ui_->stats->clear();
         ui_->chart->setSnapshot({});
+        ui_->views->setTabEnabled(1,symbol=="BTCUSDT");
+        ui_->depth->showDepth({},0);
+        ui_->enableDepth->setEnabled(symbol=="BTCUSDT");
+        ui_->tape->clear();
+        ui_->tapeSession.clear();
+        ui_->activity->setCurrentIndex(symbol == "BTCUSDT" ? 0 : 1);
     }));
     auto *timer = new QTimer(this);
     connect(timer, &QTimer::timeout, this, guiSlot(this, &LiveTradingPage::poll));
@@ -434,6 +537,74 @@ void LiveTradingPage::startPaper() {
     }
     poll();
 }
+void LiveTradingPage::showMarket(const Snapshot &s) {
+    auto &u = *ui_;
+    const auto now = s.synthetic ? s.logical_time : std::max(s.logical_time,utcNow());
+    if (s.last) {
+        const auto &last = *s.last;
+        auto age = std::chrono::duration_cast<std::chrono::seconds>(now - last.time).count();
+        u.trade->setText(QString("Last trade %1 <span style='font-size:15px'>× %2 · "
+                                 "<span style='color:%3'>%4</span><br>%5 · age %6 s%7</span>")
+            .arg(price(last.price),market::quantity(last.quantity_atoms),market::color(last.aggressor()).name(),
+                 market::direction(last.buyer),stamp(last.time)).arg(age)
+            .arg(s.trade_status == ChannelStatus::Quiet ? " / QUIET" : ""));
+    } else {
+        u.trade->setText("Last trade unavailable");
+    }
+    if (s.quote_quality.blocked) {
+        u.quote->setText("Bid/ask blocked by invalid or conflicting data. Waiting for a newer quote.");
+    } else if (s.quote) {
+        const auto &q = *s.quote;
+        const auto source = q.source_time ? stamp(*q.source_time) +
+            QString(" · source age %1 ms").arg(std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - *q.source_time).count()) : QString("no source timestamp · observation only");
+        u.quote->setText(QString("Bid %1 × %2   /   Ask %3 × %4\n%5")
+            .arg(price(q.bid),market::size(q.bid_size),price(q.ask),market::size(q.ask_size),source));
+    } else {
+        u.quote->setText("Bid/ask unavailable");
+    }
+    if (s.trade_conflicts)
+        u.trade->setText(u.trade->text() + QString("<span style='font-size:15px'> · %1 conflicting IDs</span>").arg(s.trade_conflicts));
+    if (s.analytics) {
+        const auto &a = *s.analytics;
+        const auto &t = a.trades;
+        const auto &b = a.book;
+        const auto &l = b.point.prices;
+        const QString status[] = {"waiting","eligible","size unavailable","invalid","stale","disconnected"};
+        auto line = QString("L1 · %1").arg(status[int(b.status)]);
+        if (l) line += QString("   Spread %1 (%2 bp)   Mid %3   Micro %4   OBI %5")
+            .arg(market::analyticalPrice(l->spread)).arg(double(l->bps),0,'g',5)
+            .arg(market::analyticalPrice(l->mid),market::analyticalPrice(l->micro),
+                 l->obi ? QString::number(double(*l->obi),'f',4) : "—");
+        line += QString("\nEvent OFI %1   Minute %2%3   Cumulative %4")
+            .arg(market::amount(b.event),market::amount(b.point.interval.ofi),
+                 b.point.interval.complete ? " (open)" : " (open, partial)",market::amount(b.point.cumulative));
+        const auto *bar = s.bars.empty() ? nullptr : &s.bars.back();
+        line += QString("\nSealed · Delta %1   CVD %2%3   Coverage %4")
+            .arg(bar ? market::amount(bar->direction.delta) : "—",market::amount(t.cvd.current),
+                 t.cvd.unknown ? " (partial)" : "",
+                 bar && bar->volumeCoverage() ? QString::number(*bar->volumeCoverage()*100,'f',2)+"%" : "—");
+        line += QString("\nSession VWAP %1   Rolling %2/%3 · %4")
+            .arg(market::analyticalPrice(t.session.atoms())).arg(t.samples).arg(t.period)
+            .arg(t.ready() ? market::analyticalPrice(t.rolling.atoms()) : "warming up");
+        if (s.forming) line += QString("   Forming · Δ %1   VWAP %2")
+            .arg(market::amount(s.forming->direction.delta),market::analyticalPrice(s.forming->vwap()));
+        u.stats->setText(line);
+    } else u.stats->clear();
+    u.chart->setSnapshot(s);
+    u.depth->showDepth(s.depth,std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now()-s.origin).count());
+    if (s.version && s.version == u.tapeVersion && s.session == u.tapeSession) return;
+    u.tape->clear();
+    for (std::size_t k=0; k<s.tape.size(); ++k) {
+        const auto &row = s.tape.newest(k);
+        auto *item = new QTreeWidgetItem(u.tape, {stamp(row.time).mid(11,12), price(row.price),
+            market::quantity(row.quantity_atoms), market::direction(row.buyer)});
+        item->setForeground(3,market::color(row.aggressor()));
+    }
+    u.tapeVersion = s.version;
+    u.tapeSession = s.session;
+}
 void LiveTradingPage::poll() {
     auto &u = *ui_;
     auto s = controller_->poll(std::chrono::seconds(u.quote_age->value()));
@@ -455,6 +626,8 @@ void LiveTradingPage::poll() {
     if (demo_ && !busy)
         demo_ = false;
     u.instrument->setEnabled(!busy);
+    u.enableDepth->setEnabled(!busy && u.instrument->currentText()=="BTCUSDT");
+    u.limit->setEnabled(u.enableDepth->isEnabled() && u.enableDepth->isChecked());
     u.connect->setEnabled(!busy && !closing_);
     u.disconnect->setEnabled(busy && !closing_);
     u.demo->setEnabled(!busy && !gate_->busy() && !closing_);
@@ -473,35 +646,15 @@ void LiveTradingPage::poll() {
                                  : s.channels.ack_ns ? " · book acknowledged" : " · awaiting book ack")
         : QString::fromStdString(s.state));
     if (!s.session.empty())
-        u.source->setText(QString::fromStdString(s.symbol + " · " + s.entitlement + " · " + s.unit));
+        u.source->setText(QString::fromStdString(s.symbol + " · " + s.entitlement + " · " + s.unit +
+            (s.symbol == "BTCUSDT" ? " · observation only" : "")));
     const auto now = s.synthetic ? s.logical_time : std::max(s.logical_time, utcNow());
-    if (!s.last)
-        u.trade->setText("Last trade: —");
-    if (s.last) {
-        auto age = std::chrono::duration_cast<std::chrono::seconds>(now - s.last->time).count();
-        u.trade->setText(QString("Last trade %1 · %2 · age %3 s%4")
-                             .arg(price(s.last->price))
-                             .arg(stamp(s.last->time))
-                             .arg(age)
-                             .arg(s.trade_status == ChannelStatus::Quiet ? " / QUIET" : ""));
-    }
-    if (s.quote_quality.blocked) {
-        u.quote->setText("Bid/ask blocked by invalid or conflicting data. Waiting for a newer quote.");
-    } else if (s.quote) {
-        u.quote->setText(QString("Bid %1 / Ask %2 · %3")
-                             .arg(price(s.quote->bid), price(s.quote->ask),
-                                  s.quote->source_time ? stamp(*s.quote->source_time) +
-                                      QString(" · source age %1 ms").arg(std::chrono::duration_cast<
-                                          std::chrono::milliseconds>(now - *s.quote->source_time).count())
-                                                       : "no source timestamp; observation only"));
-    } else if (!s.session.empty())
-        u.quote->setText("Bid/ask unavailable: paper Start waits for a fresh timestamped quote");
+    showMarket(s);
     if (!s.reference_price)
         u.reference->clear();
     if (s.reference_price)
         u.reference->setText(QString("REST reference last %1 · %2 (not bid/ask)")
                                  .arg(price(*s.reference_price), stamp(*s.reference_time)));
-    u.chart->setSnapshot(s);
     auto value = u.indicator->currentText() == "RSI"   ? s.rsi
                  : u.indicator->currentText() == "SMA" ? s.sma
                                                        : s.ema;

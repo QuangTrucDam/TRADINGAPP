@@ -4,7 +4,7 @@
 #include <QDateTime>
 #include <QMouseEvent>
 #include <QPainter>
-#include <QPainterPath>
+#include "CandleChart.hpp"
 #include <QToolTip>
 #include <QWheelEvent>
 #include <algorithm>
@@ -47,7 +47,7 @@ void MarketChart::paintEvent(QPaintEvent*) try {
     const QRectF volume(area.left(), price.bottom() + 26, area.width(), area.height() * .27 - 26);
     p.setPen(QColor("#2c3b4b")); p.drawRect(price); p.drawRect(volume);
     p.setPen(QColor("#a9b8ca"));
-    p.drawText(10, 20, "CLOSE · USD"); p.drawText(10, static_cast<int>(volume.top() - 3), "VOLUME · shares");
+    p.drawText(10, 20, "OHLC · USD"); p.drawText(10, static_cast<int>(volume.top() - 3), "VOLUME · shares");
     if (!data_ || data_->bars.empty()) {
         // p.drawText(price, Qt::AlignCenter, "Choose a data directory, then Load History or Run Strategy");
         p.drawText(
@@ -60,17 +60,18 @@ void MarketChart::paintEvent(QPaintEvent*) try {
     const auto first = std::lower_bound(bars.begin(), bars.end(), start_,
         [](const BarEvent& bar, double t) { return seconds(bar.end) < t; });
     const auto last = std::upper_bound(first, bars.end(), end_,
-        [](double t, const BarEvent& bar) { return t < seconds(bar.end); });
+        [](double t, const BarEvent& bar) { return t < seconds(bar.start); });
     if (first == last) return;
-    double low = static_cast<double>(first->close.units), high = low;
-    for (auto i = first; i != last; ++i) {
-        low = std::min(low, static_cast<double>(i->close.units));
-        high = std::max(high, static_cast<double>(i->close.units));
+    chart::Scale scale;
+    for (auto i=first; i!=last; ++i) {
+        if (!chart::valid(*i)) continue;
+        scale.include(double(i->low.units));
+        scale.include(double(i->high.units));
     }
-    const double padding = std::max((high - low) * .08, 1.0);
-    low -= padding; high += padding;
+    scale.pad();
+    const auto [low,high]=scale;
     auto x = [&](double t) { return area.left() + (t - start_) / (end_ - start_) * area.width(); };
-    auto y = [&](double units) { return price.bottom() - (units - low) / (high - low) * price.height(); };
+
     for (int i = 0; i <= 4; ++i) {
         const double fraction = i / 4.0;
         const double yy = price.bottom() - fraction * price.height();
@@ -84,7 +85,8 @@ void MarketChart::paintEvent(QPaintEvent*) try {
     std::vector<Bucket> buckets(static_cast<std::size_t>(std::ceil(area.width())) + 1);
     Quantity maxVolume = 0; bool overflow = false;
     for (auto i = first; i != last; ++i) {
-        const auto pixel = static_cast<std::size_t>(std::clamp(x(seconds(i->end)) - area.left(), 0.0, area.width()));
+        if (!chart::valid(*i)) continue;
+        const auto pixel = static_cast<std::size_t>(std::clamp(x((seconds(i->start)+seconds(i->end))*.5) - area.left(), 0.0, area.width()));
         auto& bucket = buckets[pixel];
         if (!bucket.first) bucket.first = &*i;
         bucket.last = &*i;
@@ -93,27 +95,28 @@ void MarketChart::paintEvent(QPaintEvent*) try {
         maxVolume = std::max(maxVolume, bucket.volume);
     }
     p.save(); p.setClipRect(price); p.setRenderHint(QPainter::Antialiasing);
-    QPainterPath line;
-    auto lineFirst = first == bars.begin() ? first : first - 1;
-    line.moveTo(x(seconds(lineFirst->end)), y(static_cast<double>(lineFirst->close.units)));
-    for (auto i = lineFirst + 1; i != last; ++i)
-        line.lineTo(x(seconds(i->end)), y(static_cast<double>(i->close.units)));
-    p.setPen(QPen(QColor("#f5ce57"), 1.5)); p.drawPath(line);
+    auto project = [&](const BarEvent &bar) {
+        const double left=x(seconds(bar.start)), right=x(seconds(bar.end));
+        return chart::geometry(bar,(left+right)*.5,right-left,scale,price);
+    };
+    for (auto i=first;i!=last;++i)
+        if (chart::valid(*i)) project(*i).draw(p);
     p.setClipRect(volume);
-    if (!overflow) {
-        p.setRenderHint(QPainter::Antialiasing, false);
-        for (std::size_t i = 0; i < buckets.size(); ++i) {
-            const auto& b = buckets[i]; if (!b.first) continue;
-            const auto color = b.last->close.units > b.first->open.units ? QColor("#45bc9c") :
-                b.last->close.units < b.first->open.units ? QColor("#df7183") : QColor("#9aabbe");
-            const double h = maxVolume == 0 ? 0 : static_cast<double>(b.volume) / static_cast<double>(maxVolume) * volume.height();
-            const double w = std::clamp(area.width() * 40.0 / (end_ - start_), 1.0, 12.0);
-            p.fillRect(QRectF(area.left() + static_cast<double>(i) - w / 2, volume.bottom() - h, w, h), color);
+    if (!overflow && maxVolume>0) {
+        for (const auto &bucket:buckets) {
+            if (!bucket.first) continue;
+            const auto c=project(*bucket.first);
+            auto ink=c.ink;
+            ink.setAlpha(185);
+            auto box=c.volume(volume,double(bucket.volume)/double(maxVolume));
+            if (box.width()<1) box.adjust((box.width()-1)/2,0,(1-box.width())/2,0);
+            p.fillRect(box,ink);
         }
     }
     p.setClipRect(area);
     if (hoverX_ >= area.left() && hoverX_ <= area.right()) {
         p.setPen(QPen(QColor("#91a3b8"), 1, Qt::DashLine));
+        p.drawLine(QPointF(area.left(),hoverY_),QPointF(area.right(),hoverY_));
         p.drawLine(QPointF(hoverX_, area.top()), QPointF(hoverX_, area.bottom()));
     }
     p.restore(); p.setPen(QColor("#a9b8ca"));
@@ -131,6 +134,7 @@ void MarketChart::mousePressEvent(QMouseEvent* e) {
 void MarketChart::mouseReleaseEvent(QMouseEvent*) { dragging_ = false; }
 void MarketChart::mouseMoveEvent(QMouseEvent* e) try {
     if (!data_ || data_->bars.empty()) return;
+    hoverY_=e->position().y();
     hoverX_ = static_cast<int>(e->position().x());
     if (dragging_) {
         const double shift = (previousX_ - e->position().x()) / std::max(1, width() - 96) * (end_ - start_);
@@ -141,9 +145,13 @@ void MarketChart::mouseMoveEvent(QMouseEvent* e) try {
     } else {
         const double t = start_ + (e->position().x() - 72) / std::max(1, width() - 96) * (end_ - start_);
         auto i = std::lower_bound(data_->bars.begin(), data_->bars.end(), t,
-            [](const BarEvent& bar, double time) { return seconds(bar.end) < time; });
-        if (i == data_->bars.end()) --i;
-        if (i != data_->bars.begin() && std::abs(seconds((i-1)->end)-t) < std::abs(seconds(i->end)-t)) --i;
+            [](const BarEvent& bar, double time) { return seconds(bar.end) <= time; });
+        if (i==data_->bars.end() || t<seconds(i->start) || t>=seconds(i->end)) {
+            QToolTip::showText(e->globalPosition().toPoint(),"No data",this);
+            update();
+            return;
+        }
+        hoverX_=qRound(72+((seconds(i->start)+seconds(i->end))*.5-start_)/(end_-start_)*(width()-96));
         const auto text = QString("%1 UTC (bar close)\\nO %2   H %3\\nL %4   C %5\\nVolume: %6 shares")
             .arg(stamp(seconds(i->end)), QString::fromStdString(formatPrice(i->open)),
                 QString::fromStdString(formatPrice(i->high)), QString::fromStdString(formatPrice(i->low)),

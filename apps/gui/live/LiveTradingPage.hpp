@@ -3,6 +3,7 @@
 #include <QPointer>
 #include <QWidget>
 #include <memory>
+namespace trading_app_cli::live { struct Snapshot; }
 namespace trading_app_desktop {
 class LiveFeedController;
 class SessionReviewDialog;
@@ -20,6 +21,8 @@ class LiveTradingPage final : public QWidget {
     bool eventFilter(QObject *, QEvent *) override;
 
   private:
+    friend struct MarketPageProbe;
+    void showMarket(const trading_app_cli::live::Snapshot &);
     void poll();
     void startPaper();
     void startDemo();
