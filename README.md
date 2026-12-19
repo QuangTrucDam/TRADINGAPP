@@ -1,47 +1,103 @@
 # TRADINGAPP
 
-**An event-driven C++20 backtesting engine with a Qt desktop interface.**
+**A C++20 and Qt 6 desktop application for backtesting, live market data and paper trading.**
 
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
 ![Qt 6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt&logoColor=white)
 ![Build](https://img.shields.io/badge/Build-CMake-064F8C?logo=cmake&logoColor=white)
 
-TRADINGAPP brings historical market data, trading strategies, simulated execution, and portfolio accounting into one desktop application. Select an instrument, configure a strategy, run a backtest, and inspect the price chart, executions, and final account values.
+TRADINGAPP combines historical simulation, streaming market data and fixed-point
+portfolio accounting in one event-driven engine. **Version 2.2** adds candlestick
+charts, a synchronized BTCUSDT order book and a [unified benchmark suite](benchmarks/README.md).
 
-Built as a quantitative development portfolio project, it focuses on explicit
-execution assumptions, exact monetary arithmetic, and separation between the
-trading engine and its user interface.
+| Workspace | Instruments | Execution |
+|---|---|---|
+| Backtesting | SPY, AAPL, AMZN, GOOGL, NVDA, TSLA | Simulated fills at the next eligible bar open |
+| Live Trading · Binance Spot | BTCUSDT | Market observation only |
+| Live Trading · Finnhub | The six US symbols above | Paper trading with eligible real-time quotes |
 
-**Current release:** historical backtesting is implemented. A separate Live Trading
-workspace is available as a UI foundation; streaming data and live paper execution
-are planned and are not connected yet.
+The application does not send orders to an exchange or broker.
 
-## Preview
+## Live Trading
 
-### Historical backtesting
+### BTCUSDT session results
+
+On **18 December 2026, 23:23:35–23:32:15 UTC**, the application recorded
+8 minutes and 40 seconds of Binance Spot trades and best bid/ask updates.
+The last trade was **45,699.87 USDT per BTC**. Level 2 was disabled for this
+session. No orders were placed and no trading P&L was generated.
+
+| Recorded metric | Result |
+|---|---:|
+| Trade messages | 9,644 |
+| Accepted bid/ask updates | 47,129 |
+| Final bid / ask (USDT) | 45,699.86 / 45,699.87 |
+| Completed one-minute candles | 8 |
+| Trades excluded from bars as late or part of the opening partial minute | 213 |
+| Processed events, including timers and connection events | 62,023 of 62,023 |
+| Recorded gaps / reconnects | 0 / 0 |
+| Core processing time, median / p95 / p99 | 2.66 / 7.63 / 10.40 µs |
+
+The final completed candle covered **23:31–23:32 UTC**. The feed continued
+for another 15 seconds, so the last trade differs from the candle close.
+
+| Open (USDT) | High | Low | Close | Volume (BTC) | Trades |
+|---:|---:|---:|---:|---:|---:|
+| 45,675.38 | 45,712.87 | 45,674.90 | 45,709.62 | 10.04273000 | 1,162 |
+
+These figures come from one completed local recording. The SHA-256 chain
+was verified across all three segments and the manifest. Timing percentiles
+use nearest rank over all 62,023 recorded processing steps. They exclude
+network transit, queue wait, recording and rendering. This sample measures
+the local processor with Level 2 off.
+
+### Workspace previews
+
+The screenshots below use synthetic BTCUSDT inputs to illustrate the interface.
+The session results above come from the public feed.
+
+![BTCUSDT market workspace with one-minute candles, session VWAP, volume, trade delta and recent trades](docs/images/btcusdt-market.png)
+
+<details>
+<summary>Level 2 order book and cumulative depth</summary>
+
+![BTCUSDT bid and ask ladder with cumulative BTC depth and a read-only liquidity estimate](docs/images/btcusdt-depth.png)
+
+</details>
+
+### Connect to BTCUSDT
+
+1. Open **Live Trading** and select **BTCUSDT**. The public Binance Spot feed requires no API key.
+2. For depth data, check **Binance Level 2** before connecting. The default snapshot requests 1,000 levels per side.
+3. Select **Connect feed**. In **Market**, inspect recent trades and one-minute candles. Choose a price overlay such as **Session VWAP** or a flow panel such as **Delta** or **CVD**.
+4. Open **Level 2** to check synchronization, bid and ask sizes, cumulative depth and estimated fills against visible liquidity.
+5. Select **Disconnect feed**, then **Review / replay / audit recording** to inspect the saved session.
+
+Recordings default to `recordings/`. Set `LIVE_RECORDING_DIR` in the local
+`.env` file to change the destination. Keep the first JSONL file, numbered
+segments and manifest together for replay.
+
+### Paper trading with US equities
+
+For an offline walkthrough, select **Run synthetic paper demo**. For live US
+market data, set `FINNHUB_API_KEY` in the repository's local `.env` file.
+Select a US symbol and enable **Finnhub bid/ask** if your subscription permits
+it. Connect the feed, configure the strategy and risk limits, and confirm
+real-time data entitlement. Once fresh timestamped quotes and trades are
+available, select **Start live paper session**.
+
+Each start creates a new simulated USD account. Paper execution uses whole
+shares and assumes full fills with unlimited liquidity. Stopping a session
+retains its holdings. The model excludes queue position and market impact.
+
+## Historical backtesting
 
 ![Backtesting workspace with price, volume, strategy settings and executions](docs/images/backtesting.png)
 
-<!-- <details>
-<summary>Live Trading workspace — interface foundation</summary>
-
-![Live Trading workspace with connection status and indicator settings](docs/images/live-trading.png)
-
-The live page has independent instrument and indicator settings. Prices and
-account values remain unavailable until a streaming feed and paper session are
-implemented.
-
-</details> -->
-
-## Features
-
-- **Interactive backtests:** choose a historical dataset and configure initial capital, strategy parameters, flat fees, and slippage.
-- **Exact accounting:** cash and prices use signed 64-bit fixed-point values at USD 0.0001 precision; quantities are whole shares.
-- **Explicit event timing:** strategies observe completed bars; historical orders use the next eligible bar-open fill model.
-- **Market visualization:** closing-price line, aligned share-volume histogram, zoom, pan, and OHLCV tooltips.
-- **Result inspection:** cash, positions, equity, realized/unrealized PnL, fees, and an execution table.
-- **Background processing:** historical loading and simulation run outside the GUIt thread, with a processed-bar counter during execution.
-- **Independent workspaces:** switch between Backtesting and Live Trading while preserving the backtest page's state.
+Configure capital, fees, slippage and strategy parameters for each symbol.
+Historical loading and simulation run on a background worker. Inspect the
+completed chart, positions, equity, realized and unrealized P&L, and fills.
+The execution table shows the latest 5,000 records.
 
 ### Available strategies
 
@@ -62,8 +118,10 @@ The desktop calls the C++ trading library directly. It does not launch a CLI or 
 |---|---|
 | `apps/gui/main.cpp` | Application startup, shared styling, page navigation, and window coordination. |
 | `BackTestingPage` | Historical inputs, per-symbol settings, background jobs, and result presentation. |
-| `LiveTradingPage` | Independent workspace for future streaming data, indicators, and paper execution. |
-| Trading API adapter | Adapter between the desktop and the existing engine. |
+| `LiveTradingPage` | Streaming prices, indicators, depth, paper controls and session review. |
+| `apps/gui/live/LivePipeline.cpp` | Provider input, event dispatch, recording and snapshot publication. |
+| `src/live`, `src/marketdata/live` | Bar construction, trade classification, microstructure indicators, depth synchronization and paper sessions. |
+| `src/recording` | Segmented recording and integrity checks. |
 | `src/marketdata`, `src/storage` | Feed abstraction, CSV validation, and timestamp normalization. |
 | `src/strategy`, `src/engine` | Strategy creation and event-driven simulation. |
 | `src/execution`, `src/portfolio` | Paper execution, order handling, and fixed-point accounting. |
@@ -125,7 +183,21 @@ With tests enabled, run `(cd build-debug && ctest -V -R OfflineTLS)` to check th
 For historical libraries and CLI without Qt, configure a separate tree with
 `-DTRADING_BUILD_GUI=OFF -DTRADING_BUILD_LIVE=OFF`. For headless live builds
 disable only the GUI. Tests default off. The transport test requires loopback access.
-With testing enabled, run `./build-debug/M3PerformanceBench` separately from CTest.
+
+### Performance benchmarks
+
+Benchmark targets are opt-in. The runner uses Python 3.8+ and the standard library.
+
+```bash
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DTRADING_BUILD_BENCHMARKS=ON
+cmake --build build-bench --target benchmarks -j4
+python3 benchmarks/scripts/run.py --list
+python3 benchmarks/scripts/run.py --benchmark order-book --size quick
+```
+
+See the [benchmark guide](benchmarks/README.md) for workload sizes, seeds,
+repetitions, JSON and CSV exports, and timing methodology. The benchmarks
+use offline fixtures and run independently of live feeds.
 
 ### Run a backtest
 
@@ -149,25 +221,15 @@ The feed expects a headerless one-minute CSV named `<SYMBOL>_1min.csv`, such as 
 2026-09-21 04:01:00,766.12,766.36,764.68,766.3069,3512
 ```
 
-Timestamps are source-local bar starts. Declare the timezone explicitly in theGUI; results display UTC. The default is `America/New_York`, but the actual sourceconvention must be confirmed for each dataset. Prices support up to four decimalplaces; volume is a nonnegative whole-share quantity. The parser validates fields,OHLC relationships, and the feed's ordering/time requirements.
+Timestamps identify the start of each bar in the source timezone. Confirm the
+dataset's timezone in the GUI. The default is `America/New_York`, and the
+application displays UTC. Prices support up to four decimal places. Volume
+must be a nonnegative whole-share quantity.
 
-The GUI's fee field is a **flat USD amount per fill**, not a percentage. Slippageis expressed in absolute price units: 10,000 units equal USD 1.
-
-## Current scope
-
-| Capability | Status |
-|---|---|
-| Historical preview and strategy execution | Implemented |
-| Interactive price/volume chart and account inspection | Implemented |
-| Separate Backtesting and Live Trading pages | Implemented |
-| Live-page RSI/SMA/EMA and period selection | UI only; calculations not connected |
-| Streaming market-data connection | Planned |
-| Live paper execution and session recording | Planned |
-| Cooperative strategy Stop | Planned; current button is disabled |
-
-Charts and account values update after the historical job finishes. Closing thewindow during a job waits for completion. The desktop currently limits jobs to 100,000 bars and displays the latest 5,000 execution records. Inputs are not persisted between launches.
-
-Backtest execution assumes full fills under the configured next-bar-open model. It does not reproduce order-book queue position, partial fills, or real network latency. Corporate-action handling is not implemented. Results are simulations, not evidence of executable profits.
+Fees are a flat USD amount per fill. Slippage uses absolute price units,
+with 10,000 units per USD. Historical strategies observe completed bars
+and assume full fills at the next eligible bar open. The simulation does
+not model corporate actions, partial fills or network latency.
 
 ## Author
 
